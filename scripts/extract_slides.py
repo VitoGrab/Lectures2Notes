@@ -22,6 +22,8 @@ tool failure (ffmpeg missing / non-zero / timed out, dirty output directory).
 import argparse
 import json
 import os
+import shutil
+import tempfile
 import subprocess
 import sys
 import warnings
@@ -145,8 +147,8 @@ def extract_frames(video_path, slides_dir, interval, timeout_s):
               f"--ffmpeg-timeout, or split the video first.", file=sys.stderr)
         sys.exit(2)
 
-    frame_files = sorted(f for f in os.listdir(slides_dir)
-                         if frame_num_of(f) is not None and f.lower().endswith(".jpg"))
+    frame_files = sorted((f for f in os.listdir(slides_dir)
+                         if frame_num_of(f) is not None and f.lower().endswith(".jpg")), key=frame_num_of)
 
     if result.returncode != 0:
         # ffmpeg often exits non-zero on a truncated container while still having
@@ -173,18 +175,18 @@ def extract_frames(video_path, slides_dir, interval, timeout_s):
     return frame_files
 
 
-def phash_cropped(img_path, size=32, crop_ratio=0.65):
+def phash_cropped(img_path, size=32, crop_ratio=0.65, roi=None):
     """Perceptual hash on center-cropped image (ignores dark borders)."""
     from PIL import Image
     with Image.open(img_path) as img:
         img = img.convert("L")
         w, h = img.size
-        left = int(w * (1 - crop_ratio) / 2)
-        top = int(h * (1 - crop_ratio) / 2)
-        right = int(w * (1 + crop_ratio) / 2)
-        bottom = int(h * (1 + crop_ratio) / 2)
-        img = img.crop((left, top, right, bottom)).resize((size, size))
-        pixels = list(img.getdata())
+        if roi is None:
+            roi = ((1 - crop_ratio) / 2, (1 - crop_ratio) / 2,
+                   (1 + crop_ratio) / 2, (1 + crop_ratio) / 2)
+        img = img.crop((int(w * roi[0]), int(h * roi[1]),
+                        int(w * roi[2]), int(h * roi[3]))).resize((size, size))
+        pixels = list(img.get_flattened_data() if hasattr(img, "get_flattened_data") else img.getdata())
     avg = sum(pixels) / len(pixels)
     return "".join("1" if p > avg else "0" for p in pixels)
 
@@ -194,7 +196,7 @@ def hamming(h1, h2):
 
 
 def dedup_frames(frame_files, slides_dir, interval, threshold=40,
-                 drift_threshold=None):
+                 drift_threshold=None, roi=None):
     """Group consecutive similar frames, keep the last of each group.
 
     Two thresholds, not one. ``threshold`` is the step test (frame i vs the
@@ -209,7 +211,8 @@ def dedup_frames(frame_files, slides_dir, interval, threshold=40,
     """
     if drift_threshold is None:
         drift_threshold = threshold * 2
-    hashes = [phash_cropped(os.path.join(slides_dir, f)) for f in frame_files]
+    hashes = [phash_cropped(os.path.join(slides_dir, f), **({"roi": roi} if roi is not None else {}))
+              for f in frame_files]
 
     groups = []
     current_group = [0]
@@ -255,9 +258,19 @@ def main():
                         help="Hamming distance from a group's FIRST frame that splits "
                              "the group; bounds chained drift on animated builds "
                              "(default: 2x --hash-threshold)")
+    parser.add_argument("--roi", nargs=4, type=float, metavar=("LEFT", "TOP", "RIGHT", "BOTTOM"),
+                        help="Normalized slide-detection rectangle; omit for upstream center crop")
+    parser.add_argument("--scratch-dir", default=None,
+                        help="Existing temporary directory (e.g. /dev/shm); publish representatives only")
     parser.add_argument("--ffmpeg-timeout", type=int, default=600,
                         help="Seconds to allow ffmpeg frame extraction (default: 600)")
     args = parser.parse_args()
+
+    if args.roi and not (0 <= args.roi[0] < args.roi[2] <= 1 and
+                         0 <= args.roi[1] < args.roi[3] <= 1):
+        parser.error("--roi requires 0 <= left < right <= 1 and 0 <= top < bottom <= 1")
+    if args.scratch_dir and not os.path.isdir(args.scratch_dir):
+        parser.error("--scratch-dir must be an existing directory")
 
     if args.interval <= 0:
         print("ERROR: --interval must be >= 1 second", file=sys.stderr)
@@ -273,8 +286,13 @@ def main():
 
     output_dir = args.output_dir or os.path.dirname(os.path.abspath(args.video_path))
 
-    slides_dir = prepare_slides_dir(output_dir)
+    if args.scratch_dir:
+        with tempfile.TemporaryDirectory(prefix="l2n-slides-", dir=args.scratch_dir) as work:
+            return _extract_and_publish(args, output_dir, work)
+    return _extract_and_publish(args, output_dir, prepare_slides_dir(output_dir))
 
+
+def _extract_and_publish(args, output_dir, slides_dir):
     # Step 1: Extract frames
     frame_files = extract_frames(args.video_path, slides_dir, args.interval,
                                  args.ffmpeg_timeout)
@@ -292,8 +310,8 @@ def main():
             print("ERROR: ffmpeg thumbnail fallback timed out after 120s",
                   file=sys.stderr)
             sys.exit(2)
-        frame_files = sorted(f for f in os.listdir(slides_dir)
-                             if frame_num_of(f) is not None and f.lower().endswith(".jpg"))
+        frame_files = sorted((f for f in os.listdir(slides_dir)
+                             if frame_num_of(f) is not None and f.lower().endswith(".jpg")), key=frame_num_of)
 
     if not frame_files:
         print("ERROR: No frames extracted", file=sys.stderr)
@@ -301,7 +319,7 @@ def main():
 
     # Step 2: Deduplicate
     unique_slides = dedup_frames(frame_files, slides_dir, args.interval,
-                                 args.hash_threshold, args.group_drift_threshold)
+                                 args.hash_threshold, args.group_drift_threshold, args.roi)
     print(f"Deduplicated: {len(frame_files)} frames → {len(unique_slides)} unique slides")
 
     # Step 3: Save metadata
@@ -320,6 +338,15 @@ def main():
     if removed:
         print(f"Cleaned up {removed} duplicate frames, kept {len(representative)} representative slides")
 
+    if args.scratch_dir:
+        # Do not touch the previous persistent result until extraction succeeded.
+        published = prepare_slides_dir(output_dir)
+        for name in sorted(representative):
+            shutil.copyfile(os.path.join(slides_dir, name), contained_path(published, name))
+        shutil.copyfile(ts_path, contained_path(published, "timestamps.json"))
+        slides_dir = published
+        ts_path = contained_path(published, "timestamps.json")
+
     for s in unique_slides:
         print(f"  Slide {s['slide']:2d}: [{fmt_hms(s['first_ts'])}-{s['time_str']}] "
               f"{s['filename']} ({s['group_size']} frames)")
@@ -327,8 +354,9 @@ def main():
     try:
         from provenance import record
         record(output_dir, "extract_slides", [slides_dir], [args.video_path],
-               tool="extract_slides.py", engine="ffmpeg+phash",
+               tool="extract_slides.py", engine="ffmpeg+ahash",
                params={"interval": args.interval, "hash_threshold": args.hash_threshold,
+                       "roi": args.roi,
                        "group_drift_threshold": args.group_drift_threshold,
                        "n_frames": len(frame_files), "n_slides": len(unique_slides)})
     except Exception as e:  # noqa: BLE001 — provenance must never fail the stage

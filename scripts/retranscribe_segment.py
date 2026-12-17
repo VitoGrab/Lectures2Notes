@@ -279,11 +279,13 @@ def load_model(model_ref):
     repair into an overnight one, with a single JSONL line as the only clue).
     """
     from faster_whisper import WhisperModel
+    threads = int(os.environ.get("LECTURE_ASR_CPU_THREADS", "0"))
+    cpu_kwargs = {"cpu_threads": threads} if threads else {}
     if os.environ.get("LECTURE_ASR_DEVICE", "").lower() == "cpu":
         # Set by transcribe_video.py once it has already fallen back (or was
         # told --device cpu): do not re-attempt CUDA and OOM a second time.
         print("[retranscribe] LECTURE_ASR_DEVICE=cpu → CPU int8", file=sys.stderr)
-        return WhisperModel(model_ref, device="cpu", compute_type="int8")
+        return WhisperModel(model_ref, device="cpu", compute_type="int8", **cpu_kwargs)
     try:
         return WhisperModel(model_ref, device="cuda", compute_type="float16")
     except Exception as gpu_err:  # noqa: BLE001 — ct2 raises bare RuntimeError
@@ -300,7 +302,7 @@ def load_model(model_ref):
         print(f"WARNING: CUDA unavailable ({str(gpu_err)[:200]}) — falling back to "
               "CPU int8. Expect ROUGHLY 10-20x slower decoding; Ctrl-C and fix CUDA "
               "if that is not acceptable.", file=sys.stderr)
-        return WhisperModel(model_ref, device="cpu", compute_type="int8")
+        return WhisperModel(model_ref, device="cpu", compute_type="int8", **cpu_kwargs)
 
 
 def transcribe_chunk(audio_path, language, glossary, beam_size=15,
@@ -489,7 +491,7 @@ def main():
     parser.add_argument("--dir", required=True, help="lecture-notes output dir")
     parser.add_argument("--audio", help="audio path (defaults to <dir>/audio.wav)")
     parser.add_argument("--language", required=True,
-                        help="REQUIRED decode language: zh / en / bilingual / auto "
+                        help="REQUIRED decode language: zh / en / pl / bilingual / auto "
                              "(bilingual and auto are mapped for faster-whisper). "
                              "Guessing wrong is what causes collapse in the first "
                              "place — if unknown, ASK before running.")

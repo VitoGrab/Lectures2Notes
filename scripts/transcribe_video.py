@@ -31,6 +31,7 @@ Language (`--lang`, REQUIRED)
                           it ties large-v3 (1535 vs 1537 real word-types,
                           precision 98.6% vs 97.8%; asr-benchmark RESULTS.md).
                           Do NOT switch to large-v3 for English.
+``pl``                  — Polish decoding; use a multilingual model (e.g. large-v3-turbo)
 ``bilingual``           — Chinese model with deterministic decode params
                           (``condition_on_previous_text=False``,
                           ``temperature=[0.0, 0.2]``,
@@ -74,6 +75,8 @@ import atexit
 import json
 import os
 import re
+import shutil
+import tempfile
 import subprocess
 import sys
 import time
@@ -195,7 +198,7 @@ DEFAULT_VAD = {
     "speech_pad_ms": 400,
 }
 
-LANG_CHOICES = ("zh", "en", "bilingual", "auto")
+LANG_CHOICES = ("zh", "en", "pl", "bilingual", "auto")
 
 
 def build_decode_params(args) -> tuple[dict, str | None]:
@@ -233,7 +236,7 @@ def build_decode_params(args) -> tuple[dict, str | None]:
             "condition_on_previous_text": not args.no_condition,
         }, None)
 
-    # zh / en: respect existing knobs (--no-condition, --beam-size).
+    # zh / en / pl: respect existing knobs (--no-condition, --beam-size).
     return ({
         "beam_size": args.beam_size,
         "vad_filter": args.vad,
@@ -384,8 +387,9 @@ def _warn_off_default(args) -> None:
         off.append(f"--beam-size {args.beam_size} (adopted: 5; beam 10 loses recall)")
     if args.initial_prompt or args.initial_prompt_file:
         off.append("--initial-prompt (invents near-miss words on a first pass)")
-    if args.model != "breeze25":
-        off.append(f"--model {args.model} (adopted: breeze25; ties large-v3 on English)")
+    reference_model = "large-v3-turbo" if args.lang == "pl" else "breeze25"
+    if args.model != reference_model:
+        off.append(f"--model {args.model} (reference for this language: {reference_model})")
     if not args.no_condition:
         off.append("--condition (propagates drift / repetition)")
     if off:
@@ -410,6 +414,11 @@ def main() -> int:
                         help="DEPRECATED alias for --lang (same values)")
     parser.add_argument("--output-dir", "-o", default=None,
                         help="Output directory (default: same as media)")
+    parser.add_argument("--scratch-dir", default=None,
+                        help="Existing directory for private temporary audio (e.g. /dev/shm); results remain in output-dir")
+    parser.add_argument("--audio-work-dir", default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--cpu-threads", type=int, default=None,
+                        help="Explicit CTranslate2 CPU threads; omitted preserves upstream default")
     parser.add_argument("--initial-prompt", default=None,
                         help="Domain glossary to bias decoding (<= ~224 tokens)")
     parser.add_argument("--initial-prompt-file", default=None,
@@ -471,15 +480,24 @@ def main() -> int:
     # Internal: index into attempt_plan(); the parent bumps it after an OOM child.
     parser.add_argument("--attempt", type=int, default=0, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.cpu_threads is not None:
+        if args.cpu_threads < 1:
+            parser.error("--cpu-threads must be positive")
+        os.environ["LECTURE_ASR_CPU_THREADS"] = str(args.cpu_threads)
+    if args.scratch_dir and not os.path.isdir(args.scratch_dir):
+        parser.error("--scratch-dir must be an existing directory")
+    if args.audio_work_dir and not args.decode_only:
+        parser.error("--audio-work-dir is internal")
 
     # Reconcile --lang vs --language. Language is REQUIRED — guessing wrong
     # (e.g. running --lang zh on English audio) produces catastrophic
     # token-collapse where Whisper hallucinates Chinese characters from
     # accented English. Caller must specify; if unknown, ASK THE USER.
     lang_help = (
-        "Pick one of: zh, en, bilingual, auto.\n"
+        "Pick one of: zh, en, pl, bilingual, auto.\n"
         "  zh         : Mandarin (may contain inline EN domain terms)\n"
         "  en         : pure English (default for international conferences)\n"
+        "  pl         : Polish (use a multilingual model)\n"
         "  bilingual  : TW conferences with deliberate CN<->EN code-switching\n"
         "  auto       : experimental detection (not recommended)\n"
         "If you don't know what the speaker(s) used, ASK the user before re-running.")
@@ -514,7 +532,7 @@ def main() -> int:
     # before doing anything. abspath() first.
     output_dir = args.output_dir or os.path.dirname(os.path.abspath(media_path))
     os.makedirs(output_dir, exist_ok=True)
-    audio_path = contained_path(output_dir, "audio.wav")
+    audio_path = contained_path(args.audio_work_dir or output_dir, "audio.wav")
     transcript_json = contained_path(output_dir, "transcript.json")
     transcript_txt = contained_path(output_dir, "transcript.txt")
     transcript_partial = contained_path(output_dir, "transcript.partial.json")
@@ -522,6 +540,17 @@ def main() -> int:
 
     if not args.decode_only:
         _warn_off_default(args)
+        if args.scratch_dir:
+            # A fresh private directory per invocation prevents cross-recording cache reuse.
+            # The decode child and collapse-retry child share this directory.
+            with tempfile.TemporaryDirectory(prefix="l2n-asr-", dir=args.scratch_dir) as work:
+                args.audio_work_dir = work
+                audio_path = contained_path(work, "audio.wav")
+                rc = _run_parent(args, output_dir, audio_path, transcript_json,
+                                 handoff_path, media_path)
+                if args.keep_audio and os.path.isfile(audio_path):
+                    shutil.copyfile(audio_path, contained_path(output_dir, "audio.wav"))
+                return rc
         return _run_parent(args, output_dir, audio_path, transcript_json,
                            handoff_path, media_path)
 
@@ -698,17 +727,17 @@ def main() -> int:
     setup_nvidia_path()
 
     def _cpu_eta() -> str:
-        if not duration_s:
-            return ""
-        return (f" This {fmt_hms(duration_s)} recording will take roughly "
-                f"{fmt_hms(duration_s * 1.5)}-{fmt_hms(duration_s * 3)} on CPU.")
+        # The upstream fixed 1.5x–3x estimate is not a measured ETA.
+        return f" Recording duration: {fmt_hms(duration_s)}." if duration_s else ""
 
     def _cpu_model():
         from faster_whisper import WhisperModel
         # The collapse-retry child (retranscribe_segment.py) loads its own
         # model; tell it not to re-attempt CUDA and OOM/fall back all over again.
         os.environ["LECTURE_ASR_DEVICE"] = "cpu"
-        return WhisperModel(model_ref, device="cpu", compute_type="int8")
+        threads = int(os.environ.get("LECTURE_ASR_CPU_THREADS", "0"))
+        kwargs = {"cpu_threads": threads} if threads else {}
+        return WhisperModel(model_ref, device="cpu", compute_type="int8", **kwargs)
 
     def model_factory():
         from faster_whisper import WhisperModel
@@ -1000,7 +1029,11 @@ def _run_parent(args, output_dir, audio_path, transcript_json, handoff_path,
             pass
         cmd = [sys.executable, os.path.abspath(__file__), *sys.argv[1:],
                "--decode-only", "--keep-audio", "--attempt", str(attempt)]
-        rc = subprocess.run(cmd).returncode
+        child_env = dict(os.environ)
+        if args.audio_work_dir:
+            cmd.extend(["--audio-work-dir", args.audio_work_dir])
+            child_env["TMPDIR"] = args.audio_work_dir
+        rc = subprocess.run(cmd, env=child_env).returncode
         nxt = None
         if rc == OOM_RETRY_RC and os.path.isfile(oom_path):
             try:
@@ -1055,6 +1088,8 @@ def _run_parent(args, output_dir, audio_path, transcript_json, handoff_path,
         return 0
     model_ref = args.model
     retry_env = dict(os.environ)
+    if args.audio_work_dir:
+        retry_env["TMPDIR"] = args.audio_work_dir
     if handoff.get("device_cpu"):
         retry_env["LECTURE_ASR_DEVICE"] = "cpu"
     # Whisper sometimes falls into 1-token-per-segment loops on accented or

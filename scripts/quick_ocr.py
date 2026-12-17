@@ -47,6 +47,10 @@ Output:
     ]
 """
 import argparse
+import csv
+import io
+import shutil
+import subprocess
 import json
 import os
 import statistics
@@ -162,16 +166,54 @@ def derive_confidence(ocr_results):
     return float(statistics.mean(confs))
 
 
+def tesseract_text_ex(img_path, languages="pol+eng", psm=11, threads=4):
+    """Adapt Tesseract TSV word boxes to Stage B's line-box contract."""
+    try:
+        env = dict(os.environ, OMP_THREAD_LIMIT=str(threads))
+        proc = subprocess.run(
+            ["tesseract", img_path, "stdout", "-l", languages, "--psm", str(psm), "tsv"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            env=env, timeout=120, check=True)
+        lines = {}
+        scores = []
+        for row in csv.DictReader(io.StringIO(proc.stdout), delimiter="\t"):
+            if row["level"] != "5" or not row["text"].strip():
+                continue
+            conf = float(row["conf"])
+            if conf < 0:
+                continue
+            x, y, w, h = (int(row[k]) for k in ("left", "top", "width", "height"))
+            key = tuple(row[k] for k in ("page_num", "block_num", "par_num", "line_num"))
+            lines.setdefault(key, []).append((x, y, x + w, y + h, row["text"].strip(), conf / 100))
+            scores.append(conf / 100)
+        items = []
+        for words in lines.values():
+            x0, y0 = min(w[0] for w in words), min(w[1] for w in words)
+            x1, y1 = max(w[2] for w in words), max(w[3] for w in words)
+            items.append(([[x0,y0],[x1,y0],[x1,y1],[x0,y1]],
+                          " ".join(w[4] for w in words),
+                          statistics.mean(w[5] for w in words)))
+        return "\n".join(i[1] for i in items), statistics.mean(scores) if scores else 0.0, items, None
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        return "", 0.0, [], f"{type(exc).__name__}: {str(exc)[:200]}"
+
+
 @die_on_unsafe_path
 def main():
     parser = argparse.ArgumentParser(description="Stage B: quick OCR for every frame")
     parser.add_argument("out_dir", help="Lecture output directory (containing slides/)")
+    parser.add_argument("--backend", choices=["rapidocr", "tesseract"], default="rapidocr")
+    parser.add_argument("--languages", default="pol+eng", help="Tesseract language packs")
+    parser.add_argument("--psm", type=int, default=11, choices=range(3, 14))
+    parser.add_argument("--ocr-threads", type=int, default=4)
     parser.add_argument("--force", action="store_true",
                         help="Accepted for compatibility. This stage always re-runs "
                              "and always overwrites slides_raw.json, so the flag is "
                              "currently a no-op; adding skip-if-exists behaviour "
                              "would change what existing callers get.")
     args = parser.parse_args()
+    if args.ocr_threads < 1:
+        parser.error("--ocr-threads must be positive")
 
     slides_dir = contained_path(args.out_dir, "slides")
     ts_path = contained_path(slides_dir, "timestamps.json")
@@ -186,8 +228,15 @@ def main():
 
     # Preflight: no engine, no stage. Degrading to empty text here poisons every
     # downstream gate silently, so this is fatal rather than a warning.
-    engine = rapidocr_engine()
-    if engine is None:
+    engine = rapidocr_engine() if args.backend == "rapidocr" else None
+    if args.backend == "tesseract":
+        if not shutil.which("tesseract"):
+            parser.error("Tesseract executable is missing")
+        available = subprocess.check_output(["tesseract", "--list-langs"], text=True).splitlines()
+        missing = set(args.languages.split("+")) - set(available)
+        if missing:
+            parser.error(f"Missing Tesseract language packs: {sorted(missing)}")
+    elif engine is None:
         print("ERROR: RapidOCR is unavailable, so Stage B cannot produce any text.\n"
               f"  {RAPIDOCR_INSTALL_HINT}", file=sys.stderr)
         sys.exit(2)
@@ -246,8 +295,11 @@ def main():
             print(f"  WARN: cannot read image {s['filename']}: {e}", file=sys.stderr)
             img_w, img_h = (0, 0)
 
-        quick_text, confidence, ocr_results, ocr_error = rapidocr_text_ex(
-            img_path, engine)
+        if args.backend == "tesseract":
+            quick_text, confidence, ocr_results, ocr_error = tesseract_text_ex(
+                img_path, args.languages, args.psm, args.ocr_threads)
+        else:
+            quick_text, confidence, ocr_results, ocr_error = rapidocr_text_ex(img_path, engine)
         if ocr_error:
             n_ocr_error += 1
             print(f"  WARN: OCR failed on {s['filename']}: {ocr_error}",
@@ -307,8 +359,10 @@ def main():
 
     atomic_write_json(out_path, results)
     record_provenance(args.out_dir, "quick_ocr", [out_path], [ts_path, slides_dir],
-                      tool="quick_ocr.py", engine="rapidocr",
+                      tool="quick_ocr.py", engine=args.backend,
                       params={"n_slides": len(results), "n_missing": n_missing,
+                              "languages": args.languages if args.backend == "tesseract" else None,
+                              "psm": args.psm if args.backend == "tesseract" else None,
                               "n_ocr_error": n_ocr_error})
 
     elapsed = time.time() - start
