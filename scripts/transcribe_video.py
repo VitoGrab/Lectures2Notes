@@ -886,7 +886,13 @@ def main() -> int:
         except Exception as e:  # noqa: BLE001
             log.emit("segment_iteration_error", status="error",
                      error=str(e)[:500], n_segments_so_far=len(results))
-            # Continue with whatever we got — partial is better than zero.
+            # Keep a partial checkpoint, but never certify incomplete decoding.
+            if results:
+                _write_partial(transcript_partial, results)
+            _KEEPALIVE.extend([segments_iter, info, model])
+            log.stage_done(success=False, n_segments=len(results), error="segment_iteration_error")
+            log.close()
+            return 2
 
         # ---- Write outputs (INSIDE the heartbeat block — see below) ----
         # faster-whisper 1.2.1 + ctranslate2 4.7.1 on Windows/CUDA abort the

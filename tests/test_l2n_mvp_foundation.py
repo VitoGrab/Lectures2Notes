@@ -42,3 +42,13 @@ def test_tesseract_tsv_adapter():
     assert abs(confidence - .85) < 1e-8
     assert items[0][0] == [[10,20],[85,20],[85,32],[10,32]]
     assert error is None
+
+
+def test_tesseract_tsv_literal_quote():
+    header = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
+    rows = '5\t1\t1\t1\t1\t1\t10\t20\t30\t12\t90\t"\n5\t1\t1\t1\t2\t1\t45\t20\t40\t12\t80\ttekst\n'
+    with patch("quick_ocr.subprocess.run", return_value=SimpleNamespace(stdout=header + rows)):
+        text, _, items, error = tesseract_text_ex("dummy.png")
+    assert text == '"\ntekst'
+    assert len(items) == 2
+    assert error is None

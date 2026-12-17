@@ -176,7 +176,7 @@ def tesseract_text_ex(img_path, languages="pol+eng", psm=11, threads=4):
             env=env, timeout=120, check=True)
         lines = {}
         scores = []
-        for row in csv.DictReader(io.StringIO(proc.stdout), delimiter="\t"):
+        for row in csv.DictReader(io.StringIO(proc.stdout), delimiter="\t", quoting=csv.QUOTE_NONE):
             if row["level"] != "5" or not row["text"].strip():
                 continue
             conf = float(row["conf"])
