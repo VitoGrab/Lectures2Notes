@@ -75,9 +75,55 @@ Test:
 
     .venv/bin/python -m unittest discover -s tests -p test_l2n_asr_audit.py -v
 
+## Priority 0 — Structural ASR review flags
+
+For both direct and chunked Polish ASR jobs, run after successful
+transcription (and, if chunked, after `audit_asr.py`):
+
+    .venv/bin/python scripts/flag_asr_review.py --dir "$OUT"
+
+This writes `asr_suspects.json` without modifying the canonical transcript,
+running inference or applying corrections. It is independent of the upstream
+English-word-list-based `flag_asr_suspects.py` / `asr_suspects.txt` and does
+not require a Polish dictionary. The chunk driver already defaults to
+`--lang pl` and passes it through to repair; forcing language does not
+guarantee that all emitted tokens use the expected alphabet.
+
+Default review cues (heuristics, not confirmed errors):
+
+| Type | Default criterion |
+|---|---|
+| `unexpected_script` | Letters outside Latin and Greek, including Cyrillic, Han, Kana and Hangul; ignore numbers, punctuation and scientific symbols. |
+| `repetition` | Four identical consecutive words or three repetitions of a phrase (2–5 words); examine adjacent segments with gaps at most 2 s. |
+| `transcript_gap` | At least 30 s without covered transcript; leading/trailing gaps only when a validated chunk manifest supplies recording duration. |
+| `repair_shortened` | Nonempty deletion or a repair block of at least eight source words retaining at most half its former word count. |
+| `overlap_divergence` | Non-owned overlap alternative for which less than 75% of its tokens match the overlapping canonical text; deduplicate identical candidates while retaining revision references. |
+
+Thresholds are configurable via `--help`. The report records the canonical
+SHA-256, zero-based segment indices, recording-relative time ranges,
+criteria, evidence and counts. Gaps may be normal pauses; repetition can be
+intentional; repair may correctly remove hallucination; overlap differences
+can reflect segmentation. Use flags to guide review, never to automatically
+remove speech. Standard Latin/English/Polish vocabulary and Greek symbols
+are permitted.
+
+For chunked jobs the report uses the verified `asr_audit/transcript_review.json`
+matching the exact canonical transcript and source manifest, including
+earlier repair alternatives. A missing audit produces a clearly labelled
+canonical-only report and warning; run the audit and repeat the flagging
+command. A stale/damaged audit fails explicitly; a new audit destination may
+be selected with `--audit-dir`. Direct jobs use existing .bak revisions if
+available. No saved backup is not proof of no earlier changes. The report
+is regenerable after review; unrelated output files are not overwritten.
+Do not start this analysis before transcription has completed.
+
+Test:
+
+    .venv/bin/python -m unittest discover -s tests -p 'test_l2n_asr*.py' -v
+
 ## Near-term data collection
 
-Keep `transcript.json`, `transcript.txt`, the ASR audit pack when applicable,
+Keep `transcript.json`, `transcript.txt`, `asr_suspects.json`, the ASR audit pack when applicable,
 `slides/timestamps.json`, representative JPEGs and `slides_raw.json`.
 Collect existing artifacts locally immediately, even before ROI automation.
 Review/crop images and remove meeting UI/personal information from OCR
@@ -90,7 +136,7 @@ exam hints and predicted questions. The LXC does not generate Markdown.
 
 ## Follow-up milestones
 
-1. Validate the retrospective ASR audit on a real completed chunked job (priority 0); collect existing source artifacts.
+1. Validate the retrospective ASR audit and structural review flags on a real completed chunked job (priority 0); collect existing source artifacts.
 2. Presentation content crop and optional OCR cleanup; preserve original frames locally (see Automated_roi.md).
 3. Prepare reviewed JSON/TXT and slide inputs for the separate study repository; defer automatic OOM subdivision and further ASR changes until needed.
 4. Web UI for job submission and downloads; optional SMB import/export to NAS.

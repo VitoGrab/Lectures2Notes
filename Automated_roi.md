@@ -282,7 +282,7 @@ Do not implement an intermediate Markdown exporter on the LXC. Existing
 artifacts are sufficient for timestamp-based grounding by the separate LLM.
 For each recording retain locally:
 
-- `transcript.json`, `transcript.txt`
+- `transcript.json`, `transcript.txt`, `asr_suspects.json` (structural review flags)
 - `asr_audit/` for completed chunked jobs, alongside local original checkpoints
 - `slides/timestamps.json` and representative JPEGs
 - `slides_raw.json`
