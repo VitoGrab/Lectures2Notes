@@ -168,7 +168,7 @@ export_to_nas() (
         members=$(tar -tf "$ARCHIVE")
         # Clear SYSTEM only on files actually present in the archive.
         while IFS= read -r file; do
-            [[ "$file" =~ ^(slide_roi/)?slides/(frame_[0-9]+\.jpg|timestamps\.json|review\.tsv)$ ]] || continue
+            [[ "$file" =~ ^slides/(frame_[0-9]+(-uncrop)?\.jpg|timestamps\.json|review\.tsv)$ ]] || continue
             local folder="${file%/*}"
             smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT\\$REMOTE_STAGE\\${folder//\//\\}" \
                 -c "setmode \"${file##*/}\" -s"

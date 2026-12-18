@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Add a validated ROI review directory to an existing private NAS lecture.
-# No media download, ASR, full-frame replacement or remote review overwrite.
+# Publish a unified sibling of an existing private NAS lecture.
+# No media download, ASR, or overwrite of the original remote lecture.
 set -Eeuo pipefail
 
 cd -- "$(dirname -- "$(realpath -- "$0")")"
@@ -25,6 +25,7 @@ SCRATCH_DIR="${SCRATCH_DIR:-/dev/shm}"
 AUTH="$(realpath -m -- "$AUTH")"
 OUT="$WORK/$DATE"
 REMOTE="$SMB_OUTPUT\\$DATE"
+TARGET="$DATE-unified"
 [[ -d "$OUT" && -f "$OUT/source.txt" && -f "$OUT/slide_roi/roi_report.json" ]] ||
     fail "Missing existing lecture or ROI: $OUT"
 [[ -r "$AUTH" && -x "$PYTHON" ]] || fail "Missing SMB auth file or Python interpreter"
@@ -34,8 +35,8 @@ exec 9>"$OUT/.lock"
 flock -n 9 || fail "Output directory is locked"
 
 # A previous successful publication (including human review edits) is immutable.
-if smbclient "$SMB_SHARE" -A "$AUTH" -D "$REMOTE" -c 'cd "slide_roi"' >/dev/null 2>&1; then
-    echo "[SKIP] Existing NAS ROI: $REMOTE\\slide_roi"
+if smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT" -c "cd \"$TARGET\"" >/dev/null 2>&1; then
+    echo "[SKIP] Existing unified NAS package: $SMB_OUTPUT\\$TARGET"
     exit 0
 fi
 
@@ -53,20 +54,35 @@ for rel in source.txt slides/timestamps.json slides_raw.json; do
         fail "NAS source differs or is missing: $REMOTE\\$rel"
 done
 
+# Read remote decisions, which may be newer than the locally generated table.
+review_args=()
+if smbclient "$SMB_SHARE" -A "$AUTH" -D "$REMOTE" -c "get \"slides\review.tsv\" \"$TMP/original-review.tsv\""; then
+    review_args+=(--original-review "$TMP/original-review.tsv")
+else
+    fail "Cannot retrieve the original review. Copy the existing NAS package locally and migrate it with lecture_export.py unify."
+fi
+if smbclient "$SMB_SHARE" -A "$AUTH" -D "$REMOTE" -c 'cd "slide_roi"' >/dev/null 2>&1; then
+    smbclient "$SMB_SHARE" -A "$AUTH" -D "$REMOTE" -c "get \"slide_roi\roi_report.json\" \"$TMP/remote-report.json\""
+    cmp -s -- "$OUT/slide_roi/roi_report.json" "$TMP/remote-report.json" ||
+        fail "Remote ROI differs from WORK; migrate the existing NAS package with lecture_export.py unify."
+    smbclient "$SMB_SHARE" -A "$AUTH" -D "$REMOTE" -c "get \"slide_roi\slides\review.tsv\" \"$TMP/crop-review.tsv\""
+    review_args+=(--crop-review "$TMP/crop-review.tsv")
+fi
+
 ARCHIVE="$TMP/roi.tar"
 touch "$ARCHIVE"
-"$PYTHON" scripts/lecture_export.py roi-archive "$OUT" --archive "$ARCHIVE"
+"$PYTHON" scripts/lecture_export.py archive "$OUT" --archive "$ARCHIVE" --include-source "${review_args[@]}"
 REMOTE_STAGE="l2n-roi-upload-${TMP##*-}"
-echo "[INFO] Uploading review directory to temporary NAS location: $REMOTE\\$REMOTE_STAGE"
-smbclient "$SMB_SHARE" -A "$AUTH" -D "$REMOTE" -c "mkdir \"$REMOTE_STAGE\""
-smbclient "$SMB_SHARE" -A "$AUTH" -D "$REMOTE\\$REMOTE_STAGE" -Tx "$ARCHIVE"
+echo "[INFO] Uploading review directory to temporary NAS location: $SMB_OUTPUT\\$REMOTE_STAGE"
+smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT" -c "mkdir \"$REMOTE_STAGE\""
+smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT\\$REMOTE_STAGE" -Tx "$ARCHIVE"
 members="$(tar -tf "$ARCHIVE")"
 while IFS= read -r file; do
-    [[ "$file" =~ ^slides/(frame_[0-9]+\.jpg|timestamps\.json|review\.tsv)$ ]] || continue
-    smbclient "$SMB_SHARE" -A "$AUTH" -D "$REMOTE\\$REMOTE_STAGE\\slides" \
+    [[ "$file" =~ ^slides/(frame_[0-9]+(-uncrop)?\.jpg|timestamps\.json|review\.tsv)$ ]] || continue
+    smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT\\$REMOTE_STAGE\\slides" \
         -c "setmode \"${file##*/}\" -s"
 done <<< "$members"
 # No overwrite flag. An interrupted or concurrent upload cannot overwrite
 # any previous ROI publication. Failed remote temporary directories remain.
-smbclient "$SMB_SHARE" -A "$AUTH" -D "$REMOTE" -c "rename \"$REMOTE_STAGE\" \"slide_roi\""
-echo "[SUCCESS] $REMOTE\\slide_roi"
+smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT" -c "rename \"$REMOTE_STAGE\" \"$TARGET\""
+echo "[SUCCESS] $SMB_OUTPUT\\$TARGET"

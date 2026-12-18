@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from lecture_export import AUDIT_FILES, build_archive, build_roi_archive, prepare_review, slide_files
+from lecture_export import AUDIT_FILES, build_archive, build_roi_archive, prepare_review, slide_files, unify_directory
 
 
 def write_json(path, data):
@@ -82,18 +82,20 @@ class BundleTests(unittest.TestCase):
         build_archive(self.root, self.archive, "video", "zoom")
         with tarfile.open(self.archive) as tar:
             self.assertEqual(tar.extractfile("slides/frame_0001.jpg").read(), b"crop")
-            self.assertEqual(tar.extractfile("slides/review.tsv").read().decode(), edited)
+            self.assertEqual(tar.extractfile("slides/review.tsv").read().decode(),
+                             edited + "frame_0002.jpg\tdiscard\tROI: no crop\n")
             self.assertIn("roi_report.json", tar.getnames())
             self.assertNotIn("slides/frame_0002.jpg", tar.getnames())
             self.assertNotIn("chunks/private.txt", tar.getnames())
             self.assertNotIn(b"private full frame", tar.extractfile("slides_raw.json").read())
         self.assertEqual((self.root / "slides/frame_0001.jpg").read_bytes(), b"private screenshot")
 
-    def test_no_candidates_header_only(self):
+    def test_no_candidates_default_discard(self):
         fixture(self.root, crop=False)
         prepare_review(self.root, "zoom")
         self.assertEqual((self.root / "slide_roi/slides/review.tsv").read_text(),
-                         "filename\tstatus\tcomment\n")
+                         "filename\tstatus\tcomment\nframe_0001.jpg\tdiscard\tROI: no crop\n"
+                         "frame_0002.jpg\tdiscard\tROI: no crop\n")
         build_archive(self.root, self.archive, "video", "zoom")
         with tarfile.open(self.archive) as tar:
             self.assertFalse(any(n.endswith(".jpg") for n in tar.getnames()))
@@ -107,13 +109,15 @@ class BundleTests(unittest.TestCase):
         raw_review.write_text(edited)
         build_archive(self.root, self.archive, "video", "zoom", include_source=True)
         with tarfile.open(self.archive) as tar:
-            self.assertEqual(tar.extractfile("slides/frame_0001.jpg").read(), b"private screenshot")
-            self.assertEqual(tar.extractfile("slides/frame_0002.jpg").read(), b"private screenshot")
-            self.assertEqual(tar.extractfile("slide_roi/slides/frame_0001.jpg").read(), b"crop")
-            self.assertNotIn("slide_roi/slides/frame_0002.jpg", tar.getnames())
-            self.assertEqual(tar.extractfile("slides/review.tsv").read().decode(), edited)
-            self.assertIn("slide_roi/slides/review.tsv", tar.getnames())
-            self.assertIn("slide_roi/roi_report.json", tar.getnames())
+            self.assertEqual(tar.extractfile("slides/frame_0001-uncrop.jpg").read(), b"private screenshot")
+            self.assertEqual(tar.extractfile("slides/frame_0002-uncrop.jpg").read(), b"private screenshot")
+            self.assertEqual(tar.extractfile("slides/frame_0001.jpg").read(), b"crop")
+            self.assertNotIn("slides/frame_0002.jpg", tar.getnames())
+            self.assertEqual(tar.extractfile("slides/review.tsv").read().decode(),
+                             "filename\tstatus\tcomment\nframe_0001.jpg\tkeep\t\nframe_0002.jpg\tdiscard\t\n")
+            self.assertFalse(any(n.startswith("slide_roi/") for n in tar.getnames()))
+            self.assertNotIn(b"private full frame", tar.extractfile("slides_raw.json").read())
+            self.assertIn("roi_report.json", tar.getnames())
             self.assertNotIn("chunks/private.txt", tar.getnames())
         self.assertEqual(raw_review.read_text(), edited)
 
@@ -125,8 +129,30 @@ class BundleTests(unittest.TestCase):
         with tarfile.open(self.archive) as tar:
             self.assertEqual(set(tar.getnames()), {
                 "slides", "slides/frame_0001.jpg", "slides/timestamps.json",
-                "slides/review.tsv", "slides_raw.json", "roi_report.json"})
+                "slides/review.tsv", "slides_raw.json", "roi_report.json",
+                "slides/frame_0001-uncrop.jpg", "slides/frame_0002-uncrop.jpg"})
             self.assertEqual(tar.extractfile("slides/frame_0001.jpg").read(), b"crop")
+
+    def test_migration_preserves_manual_review_and_source(self):
+        old = self.root / "old"
+        old.mkdir()
+        fixture(old)
+        (old / "slides/review.tsv").write_text(
+            "filename\tstatus\tcomment\nframe_0001.jpg\tkeep\toriginal note\nframe_0002.jpg\tkeep\tmanual crop needed\n")
+        (old / "slide_roi/slides/review.tsv").write_text(
+            "filename\tstatus\tcomment\nframe_0001.jpg\tdiscard\tcropped note\n")
+        destination = self.root / "new"
+        unify_directory(old, destination)
+        review = (destination / "slides/review.tsv").read_text()
+        self.assertIn("frame_0001.jpg\tdiscard\tcropped note | Original review (keep): original note", review)
+        self.assertIn("frame_0002.jpg\tkeep\tmanual crop needed", review)
+        self.assertTrue((destination / "slides/frame_0002-uncrop.jpg").exists())
+        self.assertFalse((destination / "slides/frame_0002.jpg").exists())
+        self.assertTrue((old / "slide_roi").exists())
+        self.assertEqual((destination / "transcript.txt").read_bytes(),
+                         (old / "transcript.txt").read_bytes())
+        with self.assertRaisesRegex(ValueError, "fresh destination"):
+            unify_directory(old, destination)
 
     def test_changed_source_or_crop_refuses_reuse(self):
         fixture(self.root)

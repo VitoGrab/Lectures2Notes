@@ -187,9 +187,9 @@ but verifies its source/crop hashes rather than silently reusing stale
 or manually changed images. If validation fails, inspect the existing
 ROI result; do not delete the original evidence.
 
-For a Zoom job, the local `slide_roi/slides/review.tsv` covers only actual
-crop images. The private NAS review bundle keeps both representations
-side by side, with the original full-frame layout unchanged:
+For a Zoom job the separate `slide_roi/` directory remains strictly
+internal WORK evidence for checkpoint/hash validation. The private NAS
+review bundle uses a single layout:
 
     DATE/
       source.txt
@@ -197,46 +197,39 @@ side by side, with the original full-frame layout unchanged:
       transcript.txt
       asr_suspects.json
       asr_audit/
-      slides_raw.json
+      roi_report.json
+      slides_raw.json              (crop OCR and missing-frame placeholders)
       slides/
         timestamps.json
-        review.tsv  (if already present for originals)
-        frame_*.jpg
-      slide_roi/
-        roi_report.json
-        slides_raw.json
-        slides/
-          timestamps.json
-          review.tsv
-          frame_*.jpg
+        review.tsv
+        frame_0001.jpg             (crop proposal)
+        frame_0001-uncrop.jpg      (original)
+        frame_0002-uncrop.jpg      (no safe crop for occurrence 2)
 
-The review table is generated after the ROI and fresh crop OCR stages; the
-ROI itself neither reads nor writes this table. It has columns
-`filename`, `status`, `comment`. Every
-new row starts as `pending`; the operator may use `accepted`, `rejected`,
-or their own review statuses such as `keep`, `discard` and `duplicate`.
-The comment is optional (a missing final TSV field is treated as an empty
-comment when validating the review). The table records decisions; it does
-not delete images or edit transcript/timestamps. Full-frame review decisions
-are not silently copied onto newly cropped images.
-Existing review tables are preserved, and mismatched filenames fail
-rather than reset human decisions. Unknown ROI occurrences keep their
-timeline and OCR placeholders but have no image or review row; the
-full-frame originals are in local WORK and the private NAS `slides/`
-directory. Zero candidates produces a
-header-only table and still collects audio. Inspect the report for any
-content needing manual crop recovery. The crop report's per-frame
-`export_eligible=false` remains unchanged: the NAS is a **private review
-queue**, not an approved study-repository package. Only human-approved
-images should be transferred to the study repository.
+The review table is generated after ROI and crop OCR; the crop engine
+does not read or write it. It has columns `filename`, `status`, `comment`
+and a row for every original occurrence, identified by its canonical
+`frame_NNNN.jpg` name. Crop proposals start as `pending`; unknown ROI
+starts as `discard` with comment `ROI: no crop`. Unknown occurrences retain
+their timeline, OCR placeholder and original JPEG, but no canonical
+JPEG until an operator creates a crop. Existing explicit human decisions
+and comments are retained; if the old original and crop review disagree,
+the explicit crop review takes precedence and the original decision is
+recorded in the comment. A manual keep without a crop is reported as a
+warning. Missing final comment fields are accepted. Mismatched review
+filename sets fail; no old review is silently overwritten. No row deletes an
+image or changes the timeline. Zero crops still produces a complete review
+table and collects audio. A human must review crop proposals and recover
+any essential missing image before sharing. The report's `export_eligible=false`
+remains unchanged; the NAS is a private review queue.
 
-The bundle is an explicit allowlist, not a copy of the complete working
-directory: ASR chunk checkpoints, raw media, logs and other intermediate
-evidence stay local. Original screenshots and OCR may contain names, meeting
-credentials and other private information: this dual-view bundle is only
-for an access-controlled NAS. The standalone `lecture_export.py archive`
-command still defaults to the previous crop-only layout; the runner uses
-`--include-source` to explicitly include both. The NAS
+The bundle is an explicit allowlist: ASR chunk checkpoints, raw media, logs,
+full-frame OCR and intermediate files stay local. The standalone
+`lecture_export.py archive` defaults to crop-only imagery; the runner uses
+`--include-source` to include the originals as `*-uncrop.jpg`. The latter
+must remain private: study-repository ignore rules must exclude this suffix.
+A filename ignore does not approve any proposed crop or prevent personal
+information in overlapping overlays. The NAS
 must permit creating/renaming directories and editing review files.
 The runner uploads into a unique `l2n-upload-*` sibling, applies the
 existing SYSTEM-attribute workaround to the exported slide files,
@@ -249,31 +242,39 @@ completion marker, verify the existing NAS bundle manually before
 resolving the job; subsequent attempts will refuse to replace it.
 Only a reported successful publication triggers local-source cleanup.
 No live NAS image checksum verification is performed by the runner; keep the
-local work evidence. Do not sync the private dual-view bundle into the study
-repository or send full-frame OCR to an external LLM.
+local work evidence. Review all study images for privacy and completeness;
+never add the uncropped originals or full-frame OCR to the study repository.
 
-### Add ROI to an existing full-frame NAS lecture
+### Convert an existing NAS lecture to the unified layout
 
-Run the standalone crop stage and prepare its review queue if not already
-done. Use the same `.env` (or subject-specific `LECTURE_ENV_FILE`) as the
-original job:
+For an existing full-frame WORK job with its canonical ROI result, use the
+same configuration as the original job:
 
     .venv/bin/python scripts/crop_zoom_slides.py "$WORK/2025-10-07"
     ./publish-slide-roi.sh 2025-10-07
 
-The script expects the canonical local `slide_roi/` directory, validates the
-ROI hashes, creates a pending review table if missing, and compares the
-remote original source identifier, timeline and OCR JSON byte-for-byte
-with local evidence. It uploads only ROI artifacts to a temporary directory
-inside the existing remote date, then renames that directory to
-`slide_roi` without overwrite. Existing remote reviews, original images
-and transcript files are untouched; an already present ROI directory is
-skipped. A missing or mismatched remote original (including an old crop-only
-bundle) fails rather than mixing representations. No ASR or video decoding
-is involved. Temporary archives are made under `SCRATCH_DIR` (normally tmpfs).
-The remote original JPEG checksums are not downloaded/verified; this remains
-a review workflow. A failed transfer can leave a temporary NAS directory
-for manual inspection.
+Skip the crop command if WORK already contains a validated `slide_roi/`.
+The publisher compares the remote original source identifier, timeline
+and OCR JSON against local evidence, retrieves the existing remote review
+and, if present, the matching remote ROI review. It builds a complete
+new unified bundle from WORK (including existing ASR outputs), uploads
+to a unique temporary sibling and renames it to `2025-10-07-unified`
+without overwrite. The original NAS directory remains untouched.
+A previously published unified sibling is skipped. A missing or mismatched
+source, review or ROI fails rather than mixing recordings. No inference
+or media download is involved. Scratch archives remain under
+`SCRATCH_DIR` (normally tmpfs). Remote original JPEG hashes are not
+downloaded or verified.
+
+For a downloaded existing dual-layout bundle with `slide_roi/`, use:
+
+    .venv/bin/python scripts/lecture_export.py unify "/path/to/old" --destination "/path/to/new"
+
+This validates the original/crop hashes and merges the old review tables
+into a new directory, carrying forward existing allowlisted ASR files
+without re-transcription. The destination must be fresh. Compare the
+result before replacing the old private NAS directory manually. Original
+evidence and human reviews are not deleted.
 
 Tests (synthetic artifacts and mocked inference/SMB integration):
 

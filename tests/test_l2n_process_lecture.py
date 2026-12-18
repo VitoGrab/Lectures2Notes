@@ -130,16 +130,16 @@ class ProcessTests(unittest.TestCase):
         self.assertEqual(self.trace.read_text().count("chunked_transcribe.py"), 1)
         self.assertFalse((self.base / "input" / MEDIA).exists())
         remote = self.nas / "outgoing" / DATE
-        self.assertEqual((remote / "slides/frame_0001.jpg").read_bytes(), b"private screenshot")
-        self.assertEqual((remote / "slides/frame_0002.jpg").read_bytes(), b"private screenshot")
-        self.assertEqual((remote / "slide_roi/slides/frame_0001.jpg").read_bytes(), b"crop")
-        self.assertIn("rejected", (remote / "slide_roi/slides/review.tsv").read_text())
-        self.assertFalse((remote / "slide_roi/slides/frame_0002.jpg").exists())
+        self.assertEqual((remote / "slides/frame_0001-uncrop.jpg").read_bytes(), b"private screenshot")
+        self.assertEqual((remote / "slides/frame_0002-uncrop.jpg").read_bytes(), b"private screenshot")
+        self.assertEqual((remote / "slides/frame_0001.jpg").read_bytes(), b"crop")
+        self.assertIn("rejected", (remote / "slides/review.tsv").read_text())
+        self.assertFalse((remote / "slides/frame_0002.jpg").exists())
         self.assertTrue((self.base / "work" / DATE / "status/completed.done").exists())
         # Completed jobs must not overwrite review changes on the server.
-        (remote / "slide_roi/slides/review.tsv").write_text("human edit")
+        (remote / "slides/review.tsv").write_text("human edit")
         self.assertEqual(self.run_job().returncode, 0)
-        self.assertEqual((remote / "slide_roi/slides/review.tsv").read_text(), "human edit")
+        self.assertEqual((remote / "slides/review.tsv").read_text(), "human edit")
 
     def existing_full_frame_job(self):
         from test_l2n_lecture_export import fixture
@@ -151,7 +151,7 @@ class ProcessTests(unittest.TestCase):
         shutil.copytree(out / "slides", remote / "slides")
         for name in ("source.txt", "slides_raw.json", "transcript.txt"):
             shutil.copyfile(out / name, remote / name)
-        (remote / "slides/review.tsv").write_text("human original review")
+        (remote / "slides/review.tsv").write_text("filename\tstatus\tcomment\nframe_0001.jpg\tkeep\thuman original review\nframe_0002.jpg\tdiscard\n")
         return remote
 
     def publish_roi(self, **kwargs):
@@ -161,18 +161,35 @@ class ProcessTests(unittest.TestCase):
     def test_retrofit_preserves_originals_and_remote_review(self):
         remote = self.existing_full_frame_job()
         original = {p.relative_to(remote): p.read_bytes() for p in remote.rglob("*") if p.is_file()}
+        target = remote.with_name(DATE + "-unified")
         failed = self.publish_roi(L2N_FAIL_UPLOAD="1")
         self.assertNotEqual(failed.returncode, 0)
-        self.assertFalse((remote / "slide_roi").exists())
+        self.assertFalse(target.exists())
         run = self.publish_roi()
         self.assertEqual(run.returncode, 0, run.stdout+run.stderr)
         self.assertEqual(original, {p: (remote / p).read_bytes() for p in original})
-        self.assertEqual((remote / "slide_roi/slides/frame_0001.jpg").read_bytes(), b"crop")
-        review = remote / "slide_roi/slides/review.tsv"
+        self.assertEqual((target / "slides/frame_0001.jpg").read_bytes(), b"crop")
+        self.assertEqual((target / "slides/frame_0002-uncrop.jpg").read_bytes(), b"private screenshot")
+        self.assertFalse((target / "slide_roi").exists())
+        review = target / "slides/review.tsv"
+        self.assertIn("frame_0001.jpg\tkeep\thuman original review", review.read_text())
         review.write_text("human crop review")
         self.assertEqual(self.publish_roi().returncode, 0)
         self.assertEqual(review.read_text(), "human crop review")
         self.assertTrue(all(s == "lecture_export.py" for s in self.trace.read_text().splitlines()))
+
+    def test_retrofit_uses_remote_crop_review(self):
+        remote = self.existing_full_frame_job()
+        out = self.base / "work" / DATE
+        shutil.copytree(out / "slide_roi", remote / "slide_roi")
+        (remote / "slide_roi/slides/review.tsv").write_text(
+            "filename\tstatus\tcomment\nframe_0001.jpg\tdiscard\thuman crop review\n")
+        result = self.publish_roi()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        target = remote.with_name(DATE + "-unified")
+        review = (target / "slides/review.tsv").read_text()
+        self.assertIn("frame_0001.jpg\tdiscard\thuman crop review | Original review (keep): human original review", review)
+        self.assertTrue((remote / "slide_roi").exists())
 
     def test_retrofit_refuses_mismatched_remote_source(self):
         remote = self.existing_full_frame_job()
@@ -180,7 +197,8 @@ class ProcessTests(unittest.TestCase):
         run = self.publish_roi()
         self.assertNotEqual(run.returncode, 0)
         self.assertFalse((remote / "slide_roi").exists())
-        self.assertFalse(any(remote.glob("l2n-roi-upload-*")))
+        self.assertFalse(remote.with_name(DATE + "-unified").exists())
+        self.assertFalse(any(remote.parent.glob("l2n-roi-upload-*")))
 
     def test_existing_remote_date_not_replaced(self):
         remote = self.nas / "outgoing" / DATE
