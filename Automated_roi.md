@@ -1,603 +1,285 @@
+# Automated presentation ROI — implementation plan
 
-Cel: rozszerzenie istniejącego mechanizmu wykrywania unikalnych klatek o rozpoznawanie i wycinanie obszaru prezentacji (ROI).
+**Status:** reviewed architecture and implementation specification; implementation pending.  
+**Target:** `feature/mvp` (reviewed against `6b603c3b2cdd1829363e69e04c72b5ff55b863e5`, 2026-12-18).  
+**Priority:** next MVP milestone, after the successful bounded ASR run. This document supersedes the initial ROI proposal. The existing ASR implementation is out of scope.
 
+## 1. Objective and decisions
 
-1. Założenia architektoniczne
+Extract the actual shared presentation from screen recordings, normalize its geometry before grouping adjacent frames, and run OCR on the presentation rather than the meeting/browser UI. Retain the temporal relationship to the original recording and the ability to audit and recover material.
 
-Najważniejsza decyzja: nie zastępujemy istniejącego algorytmu wykrywania unikalnych klatek.
+The architecture is feasible on the current CPU-only Debian 13 / Python 3.12 LXC. Manual rectangular cropping, bounded sampling and the existing hash comparator are straightforward. Automatic geometry detection is a heuristic problem: a rectangle or a moving area alone is not proof of a presentation. Layout classification and reliable absence detection need more recordings and measured evidence. We will not promise a universal automatic crop or introduce a neural model to complete this milestone.
 
-Rozszerzamy go o etap normalizacji obrazu, wykonywany przed porównywaniem klatek.
+Non-negotiable decisions:
 
-Docelowy przepływ:
+- **Recall first.** A redundant slide is acceptable; losing a slide, meaningful animation/build, diagram, label or part of a shared document is not. Do not equate equal slide titles, templates, or low OCR density with equal contents.
+- Keep the existing adjacent-frame hash algorithm as the comparison baseline. Improve geometry and storage first; change content matching only in a separately measured step if necessary.
+- The existing `--roi LEFT TOP RIGHT BOTTOM` remains a detection-only mask. A new content ROI is a distinct concept; it may differ by time and layout.
+- Keep legacy behavior opt-out compatible; new modes are initially explicit opt-in. The local profile continues to sample at **1 second** (not the upstream 15-second default).
+- CPU-only; no Ollama/VLM, external API, GPU or mandatory new model. No automatic external upload.
+- Keep intermediate data in RAM, with a bounded working set, under `/dev/shm` where files are necessary. Persist final artifacts, metadata, logs and recoverable representatives only. No silent ZFS spill. Run ROI/OCR and ASR sequentially by default on the 8 GiB LXC.
+- Separate modes: `screen_recording` (rectangular ROI) is the immediate deliverable; `live_camera` (perspective correction/tracking) is a later independent extension. Audio-only recordings skip visual stages.
+- Preserve the original media and completed ASR/checkpoints. Never use slide detection as an instruction to cut or discard corresponding audio.
 
-VIDEO
+## 2. Evidence and current baseline
+
+### Confirmed local tests
+
+- The 17:59 Polish Zoom browser recording initially yielded six groups at 5 s with the default central hash crop but missed actual lecture slides. The tuned detection ROI `0.25 0.27 0.75 0.935` recovered all the expected presentation states.
+- At 1 s the same ROI produced 1,080 samples and 11 representatives (1,069 duplicates removed). The lecture contains **five actual presentation states: four substantive slides plus the closing slide**, not six. Opening the chat changes the presentation layout, not the content; meeting entry/exit screens are extra candidates. The original annotation of roughly 10:25 for the third slide was approximate; the sampled transition was 10:19. Treat the native video as the authority for exact transitions.
+- Tesseract `pol+eng`, PSM 11 is the local OCR baseline. Eleven full-screen images took 8.33 s and about 73 MiB peak RSS in the shell benchmark (versus 28.86 s and about 545 MiB for RapidOCR). The corrected TSV parser no longer leaks TSV rows into text. Tesseract extracts Polish technical text well, but full-frame OCR also captures participant names, browser chrome, chat and meeting links. `pol+eng+lat` is optional: the test did not establish a general quality improvement. Confidence alone is not accuracy.
+- Bounded ASR is now end-to-end validated on the roughly three-hour noisy M4A (exit 0; wall 1:18:22; approximately 3.37 GiB maximum process RSS). This proves the feasibility of the chunked audio path, not of slide detection or of combining both peak-memory workloads. The audio test does not provide any visual ground truth.
+- Existing foundation/chunk tests (seven tests) passed on the LXC. This is historical evidence; the implementation agent must rerun the tests on its own working head.
+
+Reference timeline (nominal sample times from `timestamps.json`, with boundaries represented by the next row's start):
+
+| Start | Last sampled frame | Expected interpretation |
+|---|---|---|
+| 00:00 | 00:07 | Meeting entry screen |
+| 00:08 | 00:08 | Joining transition |
+| 00:09 | 00:09 | Meeting UI transition |
+| 00:10 | 05:44 | Slide A: definition of neoplasm |
+| 05:45 | 10:18 | Slide B: classification |
+| 10:19 | 13:58 | Slide C: carcinogenesis stages |
+| 13:59 | 16:52 | Slide D: four medical images |
+| 16:53 | 17:10 | Same slide D with chat/layout change |
+| 17:11 | 17:55 | Slide E: closing |
+| 17:56 | 17:56 | Exit transition |
+| 17:57 | 17:59 | Meeting exit screen |
+
+The 11-group baseline is acceptable. The aspirational clean result is five slide occurrences, with D covering both layouts, and none of A–E missing. Do not use the target count to force merging or suppress short slides. Preserve the closing slide. Until the automatic classifier is validated, an extra group (including entry/exit) is not a regression if content is intact.
+
+### Code audit (read from the reviewed branch)
+
+| File / function | Actual behavior and integration point |
+|---|---|
+| `scripts/extract_slides.py: main(), extract_frames()` | CLI validates normalized `--roi`, FFmpeg `fps=1/interval` writes every sampled JPEG; `--scratch-dir` wraps a private directory. Currently retains **all** sampled JPEGs until deduplication. |
+| `frame_timestamp(), frame_num_of()` | Numeric filenames and nominal timestamp `(frame_number - 1) * interval`. Maintain sample ordering and legacy time convention for ordinary inputs; explicitly verify offset/VFR cases in the new reader. |
+| `phash_cropped()` | Despite its historical name, produces a 32×32 grayscale **average hash** (aHash), using a normalized explicit mask or central 65% crop. There is no separate cursor-removal or image registration implementation. |
+| `hamming(), dedup_frames()` | Consecutive groups based on previous frame distance (<40 by default) and drift from first frame (<80 by default). No global uniqueness cache. Selects **last** frame of each group. A later return to an earlier slide is a new occurrence. |
+| `_extract_and_publish(), prepare_slides_dir()` | Writes `slides/timestamps.json` and keeps only representatives. Cleanup refuses foreign files. With scratch enabled it delays changing persistent outputs until extraction completes, but copies results one by one. The new path must also protect previous successful output on publication failure. |
+| `scripts/quick_ocr.py: main(), tesseract_text_ex()` | Reads `slides/timestamps.json`, resolves its `filename` inside `slides/`, OCRs that image. `timestamp_start=first_ts`, `timestamp_end=timestamp`; writes `slides_raw.json` with existing OCR/density/confidence fields. Feed verified cropped JPEGs to this path rather than performing full-frame OCR and trying to remove names afterwards. |
+| `scripts/dedup_semantic.py`, `scripts/ground_slides.py`, `scripts/export_web.py` | Downstream stages consume slide filenames and/or time ranges. Semantic dedup must not compensate for unsafe ROI merging, conflate unrelated image-only slides, or erase repeated occurrences. Preserve their schema and test timestamp alignment. |
+| `tests/test_l2n_mvp_foundation.py` | Tests the fixed hash ROI ignoring an outside change and the Tesseract adapter including a literal-quote regression. Add separate ROI coverage; do not weaken existing assertions. |
+
+## 3. Target pipeline
+
+```text
+Video (original, retained)
   |
-  v
-FFmpeg / dekodowanie klatek
+  +-- bounded low-resolution samples + layout evidence
+  |       -> validated ROI timeline + uncertainties
   |
-  +-------------------------+
-  |                         |
-  v                         v
-Analiza ROI             Analiza audio
-  |                         |
-  v                         v
-Profile układu        faster-whisper
-  |
-  v
-ROI timeline
-  |
-  v
-Normalizacja obrazu
-  |
-  v
-ISTNIEJĄCY ALGORYTM
-wykrywania unikalnych klatek
-  |
-  v
-Wybór najlepszego kadru
-  |
-  v
-JPEG + metadane
+  +-- bounded native-resolution samples (1 s local profile)
+          -> choose ROI for timestamp
+          -> content crop / optional perspective transform
+          -> content comparison (existing step + drift rules)
+          -> adjacent occurrence + best representative
+          -> cropped JPEG + original representative (local audit)
+          -> existing timestamps + ROI metadata -> Tesseract -> grounded export
 
+Audio -> existing chunked ASR -> transcript in the same recording timebase
+```
 
-Analiza ROI powinna działać niezależnie od transkrypcji.
+Manual mode skips automatic discovery. Auto mode uses two bounded decoding passes to allow evidence from later in a layout to inform earlier samples. First pass uses downscaled frames; second pass streams native-resolution samples and keeps only the active group's bounded candidate set. Do not randomly seek 10,800 times through a three-hour GOP-compressed recording. No need to keep a list of every full-resolution frame. A short bounded temporary block implementation is acceptable initially if its results match the streaming reference and its quota is enforced.
 
-Rozdzielamy dwa tryby przetwarzania:
+## 4. Contracts and compatibility
 
-screen_recording — nagrania Zoom/Teams, prostokątne ROI.
-live_camera — nagrania kamerą, czworokątne ROI z korekcją perspektywy.
+Implement the model and pure functions in a small shared module (proposed `scripts/slide_roi.py`); keep CLI integration in `extract_slides.py`. Use a versioned sidecar, proposed `<out>/roi_timeline.json`, outside the legacy `slides/` directory.
 
-Oba tryby powinny zwracać obraz w takiej samej postaci, aby istniejący detektor unikalnych klatek nie musiał znać źródła nagrania.
+### Geometry and timeline
 
-2. Etap 0 — Audyt obecnego mechanizmu
-
-To pierwsze zadanie dla agenta implementującego.
-
-Powinien zidentyfikować w feature/mvp:
-
-Miejsce dekodowania wideo i próbkowania klatek.
-Funkcje odpowiedzialne za porównywanie obrazów.
-Mechanizm tolerowania kursora i dynamicznych fragmentów.
-Sposób przechowywania ostatnio zaakceptowanych klatek.
-Mechanizm zapisywania JPEG.
-Powiązanie klatek z czasem nagrania.
-Konfigurację algorytmu.
-Istniejące testy.
-
-Wynik etapu: krótka mapa przepływu danych z rzeczywistymi nazwami funkcji i plików.
-
-Agent powinien również uruchomić obecne testy oraz zachować przykładowe wyniki działania algorytmu.
-
-To będzie punkt odniesienia dla kolejnych etapów.
-
-Kryterium akceptacji
-
-Obecny mechanizm działa bez modyfikacji, a agent potrafi wskazać miejsce, w którym można podmienić pełną klatkę na obraz po normalizacji ROI.
-
-3. Etap 1 — Wspólny model ROI
-
-Najpierw tworzymy interfejs niezależny od rodzaju nagrania.
-
-Proponowany model:
-
-@dataclass
+```python
+@dataclass(frozen=True)
 class ROIResult:
-    timestamp: float
-    status: str
-    roi_type: str
-    coordinates: list
-    confidence: float
+    status: str                 # presentation | no_presentation | unknown
+    roi_type: str | None        # rectangle | quadrilateral | None
+    coordinates: tuple | None
+    confidence: float | None    # heuristic score, not a calibrated probability
     layout_id: str | None
-    source: str
+    source: str                 # manual | automatic | fallback
+    reason: str
 
-
-Dopuszczalne statusy:
-
-presentation — wykryto prezentację.
-no_presentation — brak prezentacji.
-unknown — nie udało się wiarygodnie określić stanu.
-
-Typy ROI:
-
-rectangle
-quadrilateral
-
-Przykład dla Teams:
-
-{
-  "timestamp": 125.0,
-  "status": "presentation",
-  "roi_type": "rectangle",
-  "coordinates": [0.05, 0.08, 0.90, 0.84],
-  "confidence": 0.94,
-  "layout_id": "teams_standard",
-  "source": "automatic"
-}
-
-
-Dla prostokąta przyjmujemy współrzędne znormalizowane (x, y, width, height).
-
-Dla czworokąta przyjmujemy cztery punkty w ustalonej kolejności: lewy górny, prawy górny, prawy dolny, lewy dolny. Wybór jednostek należy zapisać jawnie w kontrakcie; proponuję współrzędne znormalizowane również tutaj.
-
-Dodatkowo potrzebujemy historii ROI:
-
-@dataclass
+@dataclass(frozen=True)
 class ROISegment:
     start: float
     end: float
     roi: ROIResult
+```
 
+- Rectangle: normalized **left, top, right, bottom** (LTRB), matching the existing CLI. Do not introduce ambiguous XYWH JSON. Use half-open pixel bounds with outward rounding for crops; validate finite values, ordering, in-frame geometry and nonzero area. A small, configurable outward safety margin is preferable to clipping edge content; verify it does not admit UI. Coordinates refer to the displayed frame after orientation handling, before cropping or resizing.
+- Future quadrilateral: four normalized points TL, TR, BR, BL; validate winding, convexity, degeneracy and bounds. Reject invalid geometry. No inferred 16:9 aspect ratio.
+- Timeline segments are ordered, non-overlapping, half-open `[start,end)` in seconds from the recording's common time origin. Clip to duration and cover gaps with explicit `unknown`; do not stretch a stale ROI over unknown transitions. Keep sample/transition uncertainty (e.g. one-second sampling interval), and distinguish absent geometry from absent content. A full-frame shared application may have a valid rectangle covering the whole frame.
+- A manual rectangle or manual timed override wins over automatic detection within its declared interval. Include source identity, frame size/orientation, schema version, settings, algorithm version, reasons and candidate evidence in metadata. Reject stale or mismatched overrides and malformed data, rather than silently reinterpret it.
 
-Jeden film może zawierać wiele segmentów.
-
-Ważna decyzja
-
-Nie zakładamy jednego ROI dla całego nagrania.
-
-Otwarcie chatu, zmiana układu uczestników lub przełączenie na pełny ekran mogą zmienić geometrię prezentacji.
-
-Kryterium akceptacji
-
-Można zapisać i odczytać historię ROI w JSON oraz zastosować wskazane ROI do dowolnej klatki.
-
-4. Etap 2 — Normalizacja klatek
-
-Implementujemy wspólny komponent:
-
-normalize_frame(
-    frame,
-    roi: ROIResult
-) -> np.ndarray
-
-
-Dla rectangle:
-
-cropped = frame[y1:y2, x1:x2]
-
-
-Dla quadrilateral:
-
-matrix = cv2.getPerspectiveTransform(
-    source_points,
-    destination_points
-)
-
-normalized = cv2.warpPerspective(
-    frame,
-    matrix,
-    output_size
-)
-
-
-Obraz wynikowy powinien mieć przewidywalną rozdzielczość.
-
-Proponuję zachować proporcje oryginalnego ROI, z ograniczeniem maksymalnej długości boku. Nie należy rozciągać każdego obrazu do 16:9.
-
-To szczególnie ważne przy udostępnianiu aplikacji lub dokumentów zamiast klasycznych slajdów.
-
-Integracja z obecnym detektorem
-
-W pierwszej kolejności warto wdrożyć tryb:
-
-pełna klatka
-    |
-    v
-ręcznie ustalony ROI
-    |
-    v
-normalizacja
-    |
-    v
-obecny detektor
-
-
-Pozwala to oddzielić błędy normalizacji od błędów automatycznego wykrywania ROI.
-
-Trzeba również zweryfikować, czy obecny algorytm wymaga stałego rozmiaru obrazów. Jeżeli tak, normalizacja musi zapewnić wspólną przestrzeń porównania.
-
-Kryterium akceptacji
-
-Zmiana położenia lub rozmiaru tego samego slajdu nie powoduje utworzenia nowej unikalnej klatki po jego prawidłowej normalizacji.
-
-5. Etap 3 — Automatyczne ROI dla Teams/Zoom
-
-To główny etap implementacyjny.
-
-Proponuję podzielić go na cztery niezależne zadania.
-
-3A. Wybieranie klatek reprezentatywnych
-
-Nie trzeba analizować całego wideo w pełnej rozdzielczości.
-
-Wykorzystujemy istniejący mechanizm próbkowania, ale wybieramy również klatki rozłożone w czasie.
-
-Przykładowo:
-
-30–60 klatek z całego nagrania,
-klatki reprezentujące różne stany obrazu,
-dodatkowe klatki wokół wykrytych zmian.
-
-Ważne: do wyznaczenia ROI nie należy wykorzystywać wyłącznie już wykrytych unikalnych klatek. Zmiana układu Teams może wpływać na działanie obecnego detektora.
-
-Dlatego analiza ROI powinna mieć dostęp również do surowych próbek.
-
-3B. Mapa zmian obrazu
-
-Obliczamy różnice między reprezentatywnymi klatkami.
-
-OpenCV:
-
-diff = cv2.absdiff(frame_a, frame_b)
-gray = cv2.cvtColor(diff, cv2.COLOR_BGR2GRAY)
-
-_, mask = cv2.threshold(
-    gray, 25, 255, cv2.THRESH_BINARY
-)
-
-
-Następnie łączymy informacje z wielu porównań.
-
-Szukamy obszaru, który:
-
-zajmuje istotną część kadru,
-zmienia zawartość pomiędzy slajdami,
-ma względnie stabilne granice,
-nie jest wyłącznie dynamicznym obszarem kamery.
-
-Mapa zmian dostarcza jednak tylko wskazówki.
-
-Nie powinna bezpośrednio określać końcowego prostokąta.
-
-Przykładowo dwa slajdy mogą mieć identyczne tło, a różnić się tylko tekstem w środku.
-
-3C. Wykrywanie granic
-
-Tworzymy kandydatów ROI na podstawie:
-
-krawędzi Canny,
-linii Hougha,
-prostokątnych konturów,
-mapy zmian obrazu,
-wielkości i położenia obszaru.
-
-Każdemu kandydatowi przypisujemy wynik punktowy.
-
-Przykładowo:
-
-score = (
-    w1 * boundary_score +
-    w2 * temporal_score +
-    w3 * geometry_score +
-    w4 * stability_score
-)
-
-
-Wagi należy dobrać eksperymentalnie.
-
-Trzeba uważać na przypadki, w których prezentacja zawiera własne ramki, wykresy lub prostokątne elementy.
-
-Algorytm nie powinien automatycznie wybierać największego prostokąta znalezionego na obrazie.
-
-3D. Profile geometryczne
-
-Dodajemy opcjonalne profile:
-
-layouts/
-    teams_standard.json
-    teams_chat_open.json
-    zoom_standard.json
-    zoom_chat_open.json
-
-
-Każdy profil opisuje:
-
-nazwę układu,
-oczekiwaną geometrię ROI,
-tolerancje,
-opcjonalne cechy otoczenia prezentacji.
-
-Profile są wskazówkami, nie sztywnymi współrzędnymi.
-
-Przykładowy profil:
-
+```json
 {
-  "name": "teams_chat_open",
-  "roi_type": "rectangle",
-  "expected_roi": [0.04, 0.08, 0.70, 0.84],
-  "position_tolerance": 0.08,
-  "scale_tolerance": 0.15
+  "schema_version": 1,
+  "coordinate_system": "normalized_ltrb",
+  "segments": [
+    {
+      "start": 10.0,
+      "end": 345.0,
+      "roi": {
+        "status": "presentation",
+        "roi_type": "rectangle",
+        "coordinates": [0.20, 0.25, 0.80, 0.95],
+        "confidence": null,
+        "layout_id": "manual_01",
+        "source": "manual",
+        "reason": "Illustrative geometry only; not a measured Zoom crop"
+      }
+    }
+  ]
 }
+```
 
+Illustrative segment only, not a complete timeline and not a measured rectangle. The benchmark hash ROI must not be blindly reused as a content crop.
 
-Wszystkie wartości są przykładowe, a nie zmierzone dla Teams.
+### Proposed CLI (not implemented)
 
-Nie proponuję zaczynać od rozpoznawania interfejsu przez dopasowywanie całych obrazów. Jest to wrażliwe na wersję aplikacji, motyw i skalowanie.
+| Option | Meaning |
+|---|---|
+| `--roi-mode legacy\|manual\|auto` | Default legacy; explicit selection for new processing. |
+| `--content-roi LEFT TOP RIGHT BOTTOM` | A verified manual content rectangle, distinct from `--roi`. |
+| `--roi-timeline FILE` | Validated timed manual geometry/overrides or replay of a reviewed timeline. |
+| `--scratch-dir /dev/shm` | Explicit RAM workspace for any temporary images; no disk spill in the local profile. |
+| `--interval 1` | Nominal content sampling; preserve existing CLI defaults. |
 
-Kryterium akceptacji etapu 3
+Exact option names may be adjusted with tests before implementation; this spec defines semantics. Disallow ambiguous combinations (e.g. using the legacy hash mask as an additional crop in new modes). In new modes the default hash consumes the **entire normalized presentation**, not the central 65% of it. Manual geometry does not itself prove a presentation is present; if supplied for a whole recording, retain/flag the non-slide states for review.
 
-Automatyczny detektor potrafi wyznaczyć ROI na kilku nagraniach Teams i Zoom, również wtedy, gdy prezentacja nie zajmuje całego kadru.
+### Image and time contracts
 
-Dla przypadków niejednoznacznych zwraca unknown, zamiast wymuszać błędne przycięcie.
+- Crop/rectify at source resolution and preserve the aspect ratio. Do not use the hash's 32×32 image or the first-pass thumbnail for OCR/export. If limiting exported resolution later, make it explicit and validate fine print/legends. Normalize comparison size independently of OCR size; keep baseline 32×32 aHash behavior reproducible, and compare boundary mismatch conservatively where registration is uncertain.
+- In new modes, keep `slides/frame_NNNN.jpg` as the **processing image** (cropped when geometry is verified; flagged full-frame fallback otherwise). Use a separate local `slides_original/` directory for full source-resolution representatives and `slides_review/` for suppressed or uncertain candidates/evidence when necessary. These are proposed managed output directories, not extra entries in `slides/`. Originals are deliberately retained on persistent storage, not every sampled image.
+- Keep legacy keys `slide, filename, first_ts, timestamp, time_str, group_size`. Maintain `first_ts` and `timestamp` as the first and last **observed** sample of the occurrence, for existing OCR consumers. Add `representative_ts` explicitly when choosing an earlier/better frame. The filename corresponds to the actual selected sample; the occurrence end must never move backwards just because an earlier image looks sharper. Add explicit `end_exclusive` (next state boundary or duration) and ROI/quality/review references as additive metadata. Update downstream consumers deliberately if/when they adopt the new end field. Test that OCR/grounding still use occurrence times, not representative time.
+- Use the common original recording timeline, not independent zero-based audio/video clocks if the streams have offsets. Preserve the old sample grid on normal inputs; test actual frame timestamps, VFR, initial offsets, short clips, missing frames and EOF. Do not claim sub-second precision from 1-second sampling. Keep the representative time and the true sampled presentation interval distinct.
+- Unknown geometry: retain a local full-frame candidate (or explicit still-available original) and flag it for human review; no automatic deletion and no using uncertain prior geometry. Do not treat unknown as `no_presentation`.
+- Cropped output helps minimize unwanted personal information but is not a privacy guarantee: chat/toasts can overlap content. Originals, uncertain frames and unreviewed full-frame OCR are private local artifacts. A later export should use only reviewed/eligible cropped artifacts and eligible OCR, not the entire output tree; no source media, meeting URLs/credentials, participant lists or unreviewed fallback material are automatically packaged. Keep originals accessible locally for correction.
+- Record provenance and counts (sampled, grouped, selected, uncertain, suppressed, failed). Stage results in a private work area, validate all referenced files and JSON, then publish a complete result with an atomic manifest/commit marker and protected prior output. A failed stage must not make stale OCR appear current. Refuse collisions with user-supplied files and prevent simultaneous writes to the same output directory. New mode must not quietly accept a truncated stream as complete.
 
-6. Etap 4 — Obsługa zmian układu
+## 5. Implementation stages and acceptance gates
 
-Przykładowy przebieg nagrania:
+Make small, independently testable commits. Each stage reports changed files, commands, results, limitations, and the next gate. Do not implement all automation or alter the ASR pipeline in one commit.
 
-00:00–01:10  no_presentation
-01:10–08:30  teams_standard
-08:30–10:15  teams_chat_open
-10:15–19:45  teams_standard
-19:45–20:00  no_presentation
+### ROI-0 — Baseline and fixtures (audit partly completed)
 
+- Use the current branch; rerun foundation/chunk, packaging, path containment and provenance tests and any affected upstream tests. Run a legacy extraction and OCR on the known 17:59 recording using the exact benchmark parameters, in a new output directory.
+- Prepare local, hand-labelled reference intervals and actual presentation rectangles for the five content states and the chat-open variant. Annotate screens/overlays and uncertain boundaries separately. The existing 11-frame archive is useful for still-image geometry and OCR tests, but insufficient to validate temporal discovery. Use raw video locally for the timeline.
+- Add synthetic non-personal fixtures: same slide shifted/scaled, identical template with changed bullet, image-only slide, cursor, slide build and short slide. Real Zoom/Teams files and screenshots with identifying UI stay outside Git; use anonymized test fixtures where appropriate.
+- Measure wall time, process RSS, cgroup peak, scratch high-water mark, expected/observed sample count, group count, and OCR anchors. Confirm current Python, FFmpeg and installed `cv2`/NumPy distributions without replacing the working environment. The packaging test requires requirements lists to match `pyproject.toml`.
 
-System powinien wykrywać zmianę geometrii prezentacji, niezależnie od tego, czy zmienił się sam slajd.
+**Gate:** reproducible 11-group reference (or documented decode differences), 5/5 actual presentation states, confirmed metadata contract and recorded baseline. No performance number for the 1 s ROI path is assumed from the old 5 s measurement.
 
-Implementujemy:
+### ROI-1A — Bounded frame reader and grouping, no new ROI inference
 
-Porównanie ROI między kolejnymi próbkami.
-Wykrywanie zmian pozycji i rozmiaru.
-Grupowanie podobnych układów.
-Stabilizację decyzji w czasie.
-Zapisywanie segmentów ROI.
+- Factor comparison/grouping so individual samples can be consumed sequentially while retaining the same step/drift thresholds and first/previous hashes. Keep only the active group's metadata and a constant number of full-size images; no all-frame lists or unbounded subprocess output/log buffers.
+- Use a bounded FFmpeg pipe/reader (e.g. known-size raw frames or a correctly framed image stream) or small quota-controlled blocks. Validate frame dimensions/order/PTS, cap queue/working sizes and stop child processes on failure. Preserve grouping state across block boundaries. Select the last member initially to isolate reader changes. If scratch files are necessary, use per-run private tmpfs directories and explicit capacity checks; clean them on normal failure/exit, diagnose stale directories after SIGKILL.
+- Keep the old implementation available for direct A/B regression. Retain representative JPEGs and stage publication under the output directory, not every sample. Persist progress/checkpoint metadata where useful, but a full resumable ROI implementation is not required for this stage; never label a partial extraction complete.
 
-Do porównania prostokątów można wykorzystać Intersection over Union (IoU).
+**Gate:** equivalent grouping/timing to legacy for the same sample sequence and settings, including near-threshold, gradual drift, short file and >9,999-frame cases. Validate memory on the current host with at least one long video or reproducible long synthetic stream. A nominal 3 h × 1 fps gives 10,800 samples: storing raw RGB 1920×1080 samples alone would occupy about 63 GiB; even storing all JPEGs scales with duration. Streaming should bound frame storage independently of recording duration. Initial engineering targets (to benchmark, not measured promises): slide reader + grouping cgroup/job peak below 2 GiB and per-run temporary-image quota at most 512 MiB by default, configurable; no persistent per-sample files. Temporal metadata may grow modestly with sample count. Use a separate systemd unit or cgroup for stress testing with the existing LXC limits.
 
-Warto wprowadzić histerezę: pojedynczy nietypowy kadr nie powinien natychmiast zmieniać aktywnego profilu.
+### ROI-1B — ROI model, manual crop and normalized comparison (first usable improvement)
 
-Istotne: przy zmianie ROI nie należy automatycznie resetować historii unikalnych slajdów.
+- Implement validated rectangle model, sidecar serialization/replay, and timed manual overrides. Use Pillow/NumPy for rectangular operations; no OpenCV dependency needed for this step.
+- Normalize before hash comparison, with the full content ROI as hash input. Keep the current step/drift comparator. On a shift/resize/layout change with correctly mapped content, compare normalized images rather than screen positions. Do not unconditionally split or merge because a layout ID changed; uncertain alignment falls back conservatively.
+- Publish cropped representatives and originals, preserving the existing OCR schema, filenames and occurrence times. Run the existing Tesseract backend against the cropped images.
+- Use explicitly annotated content rectangles for the initial benchmark, not the old central detection ROI. Keep the full-slide illustrations, labels and closing screen.
 
-Najpierw normalizujemy obraz, a dopiero potem sprawdzamy, czy faktycznie zmieniła się prezentacja.
+**Gate:** 5/5 states retained, no clipping after manual crop, no browser/participant text from normal cropped content, meaningful OCR anchors recovered. Synthetic identical translated/rescaled slide should remain one occurrence when correctly normalized; synthetic same-template changed body must remain distinct. If a chat resize creates one extra occurrence, accept it temporarily rather than raise thresholds globally. Do not pass manual crop tests by stripping off legitimate footer or border text.
 
-7. Etap 5 — Rozpoznawanie braku prezentacji
+### ROI-2 — Automatic candidate geometry and evidence (screen recordings)
 
-To funkcjonalność szczególnie istotna w opisanym przez Ciebie przypadku.
+Start with generic shared-screen geometry; Zoom/Teams profiles are optional hints, not required classifiers.
 
-Obecnie algorytm wykrywa 11 unikalnych obrazów, mimo że nagranie zawiera 6 właściwych slajdów.
+1. Sample scaled frames across the **whole timeline** (e.g. max long side 640 px, start with 1 s samples; optionally score geometry every 5–10 s plus change triggers). A small distributed reservoir of 30–60 frames is useful for bootstrapping priors, but not enough to detect transient layouts or brief presentations. Do not rely only on already deduplicated representatives.
+2. Use spatial boundaries (persistent horizontal/vertical edges, Canny, contour/line candidates and rectangle proposals), texture/edge structure and surrounding UI/letterbox patterns. Include a full-frame candidate. A background motion map is auxiliary: persistent motion may belong to a webcam, and a slide may stay unchanged for most of a lecture. Use two timescales: transient/frequent motion versus intermittent coherent content changes. Compute evidence in local layout windows; don't combine unrelated geometries into a single global mask.
+3. Score candidates using boundary support, temporal consistency, area, content coverage, plausibility and ambiguity versus the next-best candidate. Treat aspect ratio/centrality as soft priors only, and penalize candidates that cut text/visible content or correspond to a participant tile, interior chart, browser chrome or window frame. Use a conservative enclosing rectangle where multiple close boundary candidates remain plausible. Record reasons, rejected candidates and score margin; a heuristic confidence is not a probability.
+4. Optional geometry profiles (`layouts/*.json`) describe expected relative ROI, tolerances and optional contextual clues for meeting layouts. Calibrate only on available reference recordings; never hardcode guessed Teams coordinates. Do not rely on exact UI screenshot/template matching, theme or brand recognition. A useful presentation may be a document, application, whiteboard or desktop rather than a 16:9 slide.
+5. Produce candidate geometry/evidence first, **shadow mode**: report how automatic geometry compares to manual/reviewed boxes before using it for production crop. For ambiguity, return unknown rather than a forced crop. Prefer a padded safe crop to a tight crop that loses slide edges.
 
-Część dodatkowych detekcji pochodzi z ekranów spotkania i zmian interfejsu.
+**Gate:** all five reference states preserved; accurate rectangles in normal and chat-open layouts, visually checked content coverage; measure per-scene IoU against manual labels (initial target ≥0.90 for confidently accepted rectangular crops) and edge-content recall. If low-confidence cases abstain, report coverage/abstention separately; an all-unknown system is not a useful detector. Validate at least another distinct screen-recording layout and source geometry before adopting auto mode by default. Teams claims require actual Teams samples; the observed benchmark is Zoom.
 
-Wprowadzamy stan:
+### ROI-3 — Dynamic layout timeline and normalization-aware grouping
 
-status = "no_presentation"
+- Cluster compatible geometry observations (IoU and coordinate/scale difference), with local appearance/boundary evidence. Detect transitions via geometry and surrounding layout, separately from slide-content changes. Seek finer 1 s boundary samples around sparse detections; short layout changes must not be ignored merely due to hysteresis.
+- Apply temporal stability to **geometry decisions**, not to content retention. A single suspicious geometry observation can be flagged unknown; require multiple consistent observations to promote a new layout, backdate only to evidence-supported times. On a major geometry discontinuity or overlay, avoid reusing the old crop. Preserve uncertain interval candidates.
+- Compare normalized slides across layout switches using the existing adjacent step/drift logic. Where resampling or crop differences prevent a reliable match, keep both. Consider a more local/multi-tile or structural comparison, registration, or corroborating OCR only as a separate experiment if normalization alone fails; never merge based on OCR/title alone, nor on similar global backgrounds. Do not globally deduplicate later returns to a slide.
+- No content group may span an actual gap in presentation without marking that gap. Always preserve chronological occurrence IDs, not just unique image IDs.
 
+**Gate:** changing geometry alone does not lose content; chat-open D can merge with previous D if the pixels align reliably; real adjacent changes A–B–C remain separate. Fullscreen/browser switch, return to old layout, short overlay, same slide used later and animated builds covered in tests. Report timeline boundary error and any remaining duplicates; within one nominal sample for unambiguous transitions is an initial goal, not a promise for every video.
 
-Dla takich przedziałów nie generujemy nowych slajdów.
+### ROI-4 — Absence detection and best representative (safe cleanup)
 
-Należy jednak odróżnić brak prezentacji od udostępnionego ekranu, na którym akurat wyświetlane jest okno aplikacji.
+Absence detection and quality ranking are independent and should be tested independently.
 
-Dlatego proponuję trzy stany:
+- Introduce conservative positive evidence for `no_presentation`: meeting waiting/exit/gallery states corroborated by their context and the absence of shared content. A blank or image-only slide, shared live demo, document with little text, or occluded presentation is not sufficient evidence for absence. A temporal duration threshold or OCR length alone is not a deletion rule.
+- Initially keep every candidate and assign status; then allow explicitly enabled suppression from the **active slide list** only for confirmed absence. Persist local representative and timing in review metadata for suppressed candidates, keep source available, include review/override path. Unknown remains recoverable and is never silently removed; an all-no-presentation result is explicit, not reported as successfully extracted content.
+- Select a real frame from the same verified content occurrence: prefer complete/unoccluded ROI, large native presentation area, no transition/toast, then relative sharpness and stability. Sharpness alone can prefer noisy/overlay-heavy frames. Compare quality on the normalized ROI; rank only a bounded top-K (e.g. K=3), with the latest stable state/development of a build as the tie-break. If content materially changes, split rather than selecting away the earlier state. Keep truthful representative timestamp. Avoid automatic pixel-median synthesis in MVP: it can erase meaningful animations, text, pointers or generate non-existent frames.
+- Validate a clean 5-slide output as an aspiration on the Zoom sample, not a universal target or promotion gate at the expense of recall. If meeting screens remain ambiguous, include and flag them locally rather than misclassify.
 
-presentation
-no_presentation
-unknown
+**Gate:** all actual slides retained with clean and legible representatives; no false suppression on labelled presentation, especially medical images and short/blank/animated content. Report any extraneous groups. User review confirms any automatic exclusion and export reviewability until the classifier has adequate validation.
 
+### ROI-5 — Integration, end-to-end verification and handoff
 
-Przy niskiej pewności lepiej zachować możliwość ponownej analizy niż odrzucać materiał.
+- Rerun local Tesseract `pol+eng`, PSM 11, four threads on normalized representatives. Compare text against manually transcribed slide anchors, correct accents and terminology, and compare image-only labels visually. Track UI leakage separately and keep the original OCR schema; optional Latin and alternative PSM remain experiments.
+- Check no changes to audio/ASR chunk checkpoint behavior; link slides to existing transcript using original recording time. Confirm timestamps on both sides of a slide/layout transition. Validate legacy and new paths, replay with manual overrides, recomputation/invalidation of stale OCR and safe failure when scratch is full or output contains foreign files.
+- Produce a local review report with timeline, ROI/quality/confidence, small previews (private), counts, ambiguous/suppressed items, wall time, cgroup/RSS and scratch peak. Review locally before exporting. A straightforward timestamped export of cropped slide images + transcript is the next MVP milestone; it must not depend on VLM synthesis or semantic dedup.
 
-Kryterium akceptacji
+**Gate:** successful manual and automatic modes on the labelled local benchmark, no missing content/unsafe crop on accepted regions, uncertainty visibly recoverable, bounded execution demonstrated, correct OCR integration and timestamps. Auto stays opt-in until diverse real recordings pass. Document residual limitations and how to override. No web UI or NAS integration required to pass this milestone.
 
-Ekran dołączania do spotkania, zakończenia i widok samych uczestników nie trafiają do końcowego zbioru slajdów.
+## 6. Deferred extension — camera recordings
 
-8. Etap 6 — Wybór najlepszego kadru slajdu
+Preserve the model's quadrilateral capability, but do not delay the screen-recording MVP for camera support. The source video may have perspective distortion, moving people, partial obstruction, glare, rolling exposure, zoom and varying lighting.
 
-Ten etap można wdrożyć niezależnie od automatycznej detekcji ROI.
-
-Obecny algorytm identyfikuje moment pojawienia się nowego obrazu.
-
-Nowy mechanizm powinien wybierać najlepszy kadr z czasu, przez który ten obraz był wyświetlany.
-
-Kryteria:
-
-ostrość,
-stabilność,
-brak animacji przejścia,
-brak powiadomień,
-możliwie duża powierzchnia prezentacji,
-brak chwilowych zasłonięć.
-
-Proponowany kontrakt:
-
-select_best_frame(
-    frames: list[np.ndarray],
-    roi_history: list[ROISegment]
-) -> np.ndarray
-
-
-Warto również rozważyć medianę pikselową kilku wyrównanych klatek.
-
-Może ona ograniczyć wpływ ruchomego kursora.
-
-Nie należy jednak stosować mediany automatycznie do slajdów zawierających animacje lub wideo.
-
-9. Etap 7 — Oddzielna obsługa prezentacji na żywo
-
-Dla nagrań kamerą proponuję odrębny moduł.
-
-Nie próbowałbym na początku wykorzystywać pełnego mechanizmu Teams/Zoom.
-
-7A. Ręczne wskazanie rogów — pierwsza wersja
-
-Użytkownik wybiera reprezentatywną klatkę i wskazuje cztery rogi prezentacji.
-
-System zapisuje:
-
-{
-  "roi_type": "quadrilateral",
-  "corners": [
-    [0.10, 0.20],
-    [0.90, 0.15],
-    [0.88, 0.85],
-    [0.12, 0.90]
-  ],
-  "source": "manual"
-}
-
-
-Współrzędne są znormalizowane.
-
-Na tej podstawie wykonujemy korekcję perspektywy.
-
-Przy nieruchomej kamerze jedna kalibracja może wystarczyć dla całego nagrania.
-
-7B. Automatyczne wykrywanie ekranu
-
-Kolejnym krokiem będzie wykrywanie czworokątów na podstawie:
-
-krawędzi,
-konturów,
-długich linii,
-stabilności geometrycznej,
-zmian zawartości ekranu.
-
-Trzeba uwzględnić niestatyczne tło, ruch osób oraz zmienne oświetlenie.
-
-7C. Śledzenie narożników
-
-Jeśli kamera się przemieszcza, potrzebne będzie aktualizowanie ROI.
-
-Możliwe mechanizmy:
-
-optical flow,
-dopasowanie punktów charakterystycznych,
-ponowna detekcja granic ekranu.
-
-W przypadku utraty śledzenia system powinien oznaczyć fragment jako unknown i umożliwić kolejną kalibrację.
-
-Nie należy automatycznie stosować starego ROI po wyraźnej zmianie położenia kamery.
-
-10. Kolejność implementacji
-
-Proponuję realizację w osobnych, testowalnych zmianach.
-
-Krok	Zakres	Rezultat
-0	Audyt obecnego kodu	Mapa integracji
-1	Model ROI	Wspólny interfejs
-2	Normalizacja	Obsługa ręcznego ROI
-3	Temporal ROI	Automatyczne wykrywanie
-4	Profile Teams/Zoom	Dopasowanie układów
-5	ROI timeline	Obsługa zmian układu
-6	no_presentation	Eliminacja ekranów spotkania
-7	Best frame	Lepsza jakość JPEG
-8	Live manual ROI	Korekcja perspektywy
-9	Live automatic ROI	Automatyzacja nagrań kamerą
-10	Tracking	Obsługa ruchu kamery
-
-Wdrożenie kroków 8–10 powinno pozostać niezależne od rozwoju obsługi Teams/Zoom.
-
-11. Testy regresyjne
-
-Przed implementacją agent powinien przygotować zestaw nagrań referencyjnych.
-
-Proponowane przypadki:
-
-Scenariusz	Oczekiwane zachowanie
-Teams, standardowy układ	Poprawne prostokątne ROI
-Teams, otwarcie chatu	Zmiana ROI bez nowego slajdu
-Zoom, kamera obok prezentacji	Pominięcie kamery
-Zoom, początek spotkania	no_presentation
-Zoom, zakończenie	no_presentation
-Prezentacja z animacjami	Brak nadmiernej liczby slajdów
-Udostępnione okno aplikacji	Zachowanie proporcji
-Live, nieruchoma kamera	Jedna korekcja perspektywy
-Live, ruchoma kamera	Aktualizacja ROI lub unknown
-Niska pewność detekcji	Bezpieczny fallback
-Metryki
-
-Warto mierzyć oddzielnie:
-
-skuteczność detekcji obecności prezentacji,
-zgodność wykrytego ROI z ręcznie oznaczonym obszarem (IoU),
-liczbę fałszywych slajdów,
-liczbę pominiętych rzeczywistych slajdów,
-jakość końcowego przycięcia,
-czas przetwarzania.
-
-Dla Twojego przykładu celem funkcjonalnym byłoby przejście z 11 kandydatów do 6 właściwych slajdów, bez utraty żadnego z nich.
-
-Nie traktowałbym jednak tego jednego nagrania jako wystarczającego testu jakości.
-
-12. Ważne decyzje implementacyjne
-
-Zachowanie kompatybilności: początkowo nowy moduł powinien być opcjonalny.
-
-Przykładowa konfiguracja:
-
-roi:
-  enabled: true
-  mode: auto
-  recording_type: screen_recording
-
-  detection:
-    sample_interval: 10
-    confidence_threshold: 0.80
-
-  fallback:
-    strategy: manual
-
-  output:
-    save_metadata: true
-    save_original_frame: false
-
-
-To proponowany format, który należy dopasować do istniejącej konfiguracji projektu.
-
-Przy roi.enabled: false obecny pipeline powinien działać dokładnie jak dotychczas.
-
-Dwa przebiegi analizy: rekomenduję najpierw rozpoznanie ROI na reprezentatywnych klatkach, a potem właściwe wykrywanie unikalnych slajdów na obrazach znormalizowanych. Pozwala to wykorzystać informacje z późniejszych fragmentów nagrania do wyznaczenia poprawnego ROI we wcześniejszych fragmentach.
-
-Wydajność: nie ma potrzeby tworzenia wszystkich pełnych JPEG na dysku. Warto wykorzystywać zmniejszone obrazy do analizy ROI, a oryginalną rozdzielczość do końcowego eksportu.
-
-Metadane: dla każdego wyniku zapisujemy czas, ROI, profil, poziom pewności i metodę ustalenia obszaru. Umożliwi to ponowne wygenerowanie obrazów po poprawieniu ROI.
-
-13. Instrukcja dla agenta implementującego
-
-Poniższy tekst można bezpośrednio przekazać agentowi mającemu dostęp do repozytorium.
-
-Pracujesz na repozytorium VitoGrab/Lectures2Notes, branch feature/mvp.
-
-Twoim zadaniem jest etapowe rozszerzenie obecnego mechanizmu wykrywania unikalnych klatek o obsługę ROI.
-
-Zachowaj istniejący algorytm porównywania obrazów i aktualny format wyników, chyba że zmiana jest niezbędna i uzasadniona.
-
-Najpierw przeanalizuj rzeczywistą strukturę repozytorium. Zidentyfikuj funkcje odpowiedzialne za dekodowanie wideo, próbkowanie klatek, porównywanie obrazów i zapis wyników.
-
-Następnie zaimplementuj:
-
-Wspólny model ROI i historię ROI w czasie.
-Normalizację obrazu dla prostokąta i czworokąta.
-Integrację ręcznie zdefiniowanego ROI z istniejącym detektorem.
-Automatyczne rozpoznawanie prostokątnego ROI dla Teams/Zoom na podstawie wielu klatek.
-Pomocnicze profile geometryczne Teams/Zoom.
-Obsługę zmian układu podczas nagrania.
-Rozpoznawanie przedziałów bez prezentacji.
-Wybór najlepszego kadru danego slajdu.
-Osobny tryb prezentacji na żywo z ręcznym wskazaniem czterech rogów.
-Opcjonalne automatyczne wykrywanie i śledzenie czworokątnego ROI.
-
-Każdy etap implementuj jako osobną, testowalną zmianę.
-
-Nie dodawaj zależności od modeli AI, jeśli problem można rozwiązać z użyciem OpenCV.
-
-Nie zmieniaj mechanizmu transkrypcji audio.
-
-Zapewnij możliwość całkowitego wyłączenia nowego mechanizmu ROI.
-
-Dla każdego etapu przedstaw zmodyfikowane pliki, uzasadnienie integracji, testy i potwierdzenie zgodności z wcześniejszym działaniem.
-
-Nie implementuj całego rozwiązania jednocześnie. Zacznij od audytu i integracji ręcznego ROI.
-
-Podsumowanie architektury
-
-Docelowo Lectures2Notes powinien posiadać trzy niezależne komponenty:
-
-1. ROI Detection — ustala, co jest prezentacją i gdzie znajduje się na obrazie.
-
-2. Frame Normalization — wycina lub prostuje prezentację, niezależnie od sposobu nagrania.
-
-3. Unique Frame Detection — istniejący mechanizm wybierający unikalne obrazy.
-
-Takie rozdzielenie umożliwi rozwijanie obsługi Teams/Zoom i prezentacji na żywo bez ingerowania w algorytm, który już dobrze działa.
-
-Najważniejszy pierwszy krok implementacyjny to ręczne ROI wraz z normalizacją przed porównywaniem klatek. Dopiero po jego sprawdzeniu warto dodawać automatyczne rozpoznawanie geometrii.
-
-Plan jest gotowy jako specyfikacja architektoniczna, ale nie jako zweryfikowana analiza konkretnych plików feature/mvp.
+1. Manual four-corner calibration, optional time intervals; normalize with a validated perspective transform (`getPerspectiveTransform`, `warpPerspective`). Preserve plausible aspect ratio based on user calibration/geometry; never force every source to 16:9. Fail safely on invalid/cropped-off corners.
+2. Optional automatic quadrilateral proposals from boundaries, temporal support and geometry. No assumption that the largest quadrilateral is the screen.
+3. Optional corner tracking via feature correspondences/optical flow with periodic re-detection; on tracking loss or camera movement, return unknown and request/replay a new calibration.
+
+Test these separately with fixed and moving camera samples, not with the noisy audio-only lecture. Speaker diarization/separation, noise enhancement, automated course classification, SMB/NAS import/export and web UI are separate roadmap items.
+
+## 7. Dependency and performance policy
+
+- Manual processing uses dependencies already in the project (Pillow, NumPy, FFmpeg, Tesseract). Automatic detection may use OpenCV if the current LXC environment supports it. `cv2` is not a declared direct dependency in the reviewed requirements; inspect actual installed distributions (including RapidOCR's transitive dependencies) before choosing one compatible package. Do not install conflicting OpenCV wheels that expose the same `cv2` namespace or upgrade NumPy/PyAV/ASR dependencies blindly. If a package is added, update the matching dependency declarations and test `pip check` plus imports in Python 3.12. Missing optional detection support must be explicit, with manual/legacy still usable.
+- Keep OpenCV/FFmpeg thread limits configurable/benchmark-driven. CPU availability from the cgroup/affinity should be respected; do not assume all host threads are available. Measure job-level memory including decoder, OCR subprocess and tmpfs (process RSS is insufficient). Use the 8 GiB LXC baseline unless the operator changes it; tmpfs advertised capacity is not the container's actual available RAM.
+- Do not use staging as an excuse to persist thousands of small transient JPEGs on ZFS or on SMB. Permanent representatives, source, transcript/checkpoints, metadata and logs remain persistent. Use a separate output per recording, no automatic NAS writes in this milestone.
+
+Official technical references for implementation (APIs are feasible; they do not prove detector accuracy):
+- [FFmpeg filters — fps and timestamp handling](https://ffmpeg.org/ffmpeg-filters.html#fps)
+- [FFmpeg formats — image2/image2pipe](https://ffmpeg.org/ffmpeg-formats.html#image2_002c-image2pipe)
+- [OpenCV contour detection](https://docs.opencv.org/4.x/df/d0d/tutorial_find_contours.html)
+- [OpenCV Hough line detection](https://docs.opencv.org/4.x/d9/db0/tutorial_hough_lines.html)
+- [OpenCV Python wheel installation guidance](https://pypi.org/project/opencv-python-headless/)
+
+## 8. Regression matrix and promotion criteria
+
+| Scenario | Required behavior |
+|---|---|
+| Known Zoom video, 1 s, five labelled slides | 5/5 recall; all text/medical image labels intact; closing slide retained. |
+| Same content moved/scaled, chat open/closed, fullscreen/browser | Same normalized content when reliably aligned; duplicates allowed when uncertain. |
+| Same background/template with changed bullets, short slide, build, image-only slide | Distinct meaningful states retained; no OCR-only deletion/merge. |
+| Webcam/gallery/meeting entry/exit | Geometry/absence evidence and recoverable candidate; only confirmed absence suppressed. |
+| Shared app/document, portrait/4:3/16:9 | Content preserved; no forced aspect ratio or cut footer. |
+| Low confidence, occlusion, invalid rectangle | Explicit uncertainty/manual override; no silent stale crop. |
+| Repeated slide at non-adjacent times | Separate chronological occurrences. |
+| VFR, audio/video offset, short file, >9,999 samples, incomplete decode | Correct order/timestamps, explicit failure/uncertainty, no partial success. |
+| Long recording, scratch quota, interrupted job | Bounded working set, no ZFS spill, last valid results protected. |
+| Legacy invocation and downstream OCR/grounding | Same schema and compatible behavior, no ASR regressions. |
+| Camera recordings | Deferred validation, separate tests. |
+
+Primary quality metric is manually labelled content-state recall and coverage, not number of JPEG files. Record false merges/missed states, extra occurrences, crop IoU and edge-content coverage, presence-classification precision/recall, unknown duration, OCR anchor accuracy/ UI leakage, timestamp errors, wall time, sample rate, peak cgroup memory and scratch bytes. Count uncertain and suppressed candidates explicitly. Do not infer word error rate, detector accuracy or production readiness from a single recording.
+
+## 9. Execution order and deliverables
+
+| Step | Scope | Deliverable |
+|---|---|---|
+| ROI-0 | Audit + reference fixtures | Baseline report & labelled local corpus |
+| ROI-1A | Bounded frame handling | Streaming/bounded compatibility; long-run memory test |
+| ROI-1B | Model, manual timeline, crop + OCR | First useful normalized slide output |
+| ROI-2 | Automatic geometry in shadow mode | Candidate scores and reviewed ROI accuracy |
+| ROI-3 | Layout-change timeline | Conservative normalized grouping across layouts |
+| ROI-4 | Absence labels, best frame, optional suppression | Recoverable cleanup and higher-quality images |
+| ROI-5 | Integrated validation | Timestamped slide + OCR artifacts ready for the export stage |
+| Later | Camera quadrilateral, tracking | Independent extension |
+
+Next implementation task: **ROI-0 then ROI-1A/1B**, in focused commits. The first usable outcome is a verified manual crop with correct OCR, not a perfect universal automatic detector. Reuse tested audio, keep legacy slide extraction callable, preserve original representatives and seek explicit review of uncertain material. Subsequent commits may refine this specification with benchmark evidence. This review changed documentation only; none of the new ROI APIs, quality gates or resource targets are implemented/verified yet.
