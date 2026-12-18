@@ -103,7 +103,7 @@ def check_review(path: Path, names: list[str]) -> None:
         if next(reader, None) != REVIEW_HEADER:
             raise ValueError("review.tsv has an unexpected header")
         rows = list(reader)
-    if any(len(r) != 3 for r in rows) or sorted(r[0] for r in rows) != sorted(names):
+    if any(len(r) not in (2, 3) for r in rows) or sorted(r[0] for r in rows) != sorted(names):
         raise ValueError("Existing review.tsv does not match the current images; preserve it and resolve manually")
 
 
@@ -191,3 +191,4 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+

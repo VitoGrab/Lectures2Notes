@@ -86,9 +86,17 @@ For audio-only jobs, skip all visual steps.
 - Infer left/right, upper/lower presentation edges using dark exterior strips,
   edge contrast and agreement with the banner position. There is no fixed
   1920×1080 coordinate system, and the legacy hash mask is not reused as a crop.
-  The initial geometry profile is intentionally restricted to dark-letterboxed
-  browser Zoom layouts. Unsupported layouts, ambiguous edges or unconfirmed
-  labels yield `unknown`, not proven absence.
+  The legacy geometry profile supports dark-letterboxed browser Zoom layouts.
+  The second profile detects a large, thin green share-frame rectangle with
+  supported edges and confirms the share label locally at its upper edge.
+  It estimates the interior of the shared area, removes the green fringe,
+  and trims symmetric dark side margins only where long contrast edges support
+  the narrower slide boundary. It does not impose a fixed slide aspect ratio.
+  Nearly empty dark loading screens and possible Office editing ribbons
+  abstain; the latter heuristic is not general application recognition.
+  Unsupported layouts, ambiguous edges or unconfirmed labels yield `unknown`,
+  not proven absence. A shared area may contain additional program controls;
+  it is not automatically certified as a clean slide.
 - The banner overlaps the presentation in the reference recording. Trim the
   full-width top strip through the banner's lower edge plus a small margin;
   record the original estimated boundary and exact trimmed pixels. This is
@@ -100,7 +108,8 @@ For audio-only jobs, skip all visual steps.
   only), `slides/timestamps.json` (all source occurrence IDs and timing),
   `slides_raw.json` (fresh OCR on proposed crops, explicit
   `roi_not_proposed` placeholders for unknowns) and `roi_report.json`
-  (half-open source-pixel boxes, normalized crop boxes, reason, top trim,
+  (half-open source-pixel boxes, including `shared_area_box` when an explicit
+  green frame is detected, normalized crop boxes, reason, top trim,
   counts, source/output hashes, engine version and review state). Proposal
   OCR and timestamp rows have `review_required=true` and
   `export_eligible=false`. Unknown frames remain available in the original
@@ -112,6 +121,8 @@ For audio-only jobs, skip all visual steps.
   crop OCR or mismatched/changing inputs aborts publication. A zero-candidate
   result is explicitly reported and is not an ASR failure. Existing
   destinations are preserved; use `--roi-dir slide_roi_v2` to rerun.
+  This alternative directory is for isolated review; the collection runner
+  still uses the default `slide_roi` directory.
   After SIGKILL, a stale hidden staging directory or lock may remain; review
   and remove it only after confirming the process is no longer active.
 - This stage **cannot discover a slide lost during legacy grouping**, verify
@@ -130,11 +141,28 @@ both have a 25-pixel top trim. Contact-sheet review found no meeting chrome
 in these six candidates; this does not establish a general clean-crop
 guarantee. Original source checksums verified. The test environment has only
 Tesseract English, which recognized the Polish banner on these six examples;
-validate `pol+eng` on the LXC. Seven synthetic regression tests pass:
+validate `pol+eng` on the LXC. The original seven regression tests and six additional green-frame tests pass:
 
 ```bash
 .venv/bin/python -m unittest discover -s tests -p test_l2n_zoom_roi.py -v
 ```
+
+Second layout regression (2025-10-07 lecture, six supplied representative
+frames, 1920×1080; tested on 2026-12-18):
+- Waiting-room frames 0497 and 0502: unknown, no share label.
+- Frame 0505: a green-bordered but empty/dark shared area; now unknown instead
+  of a false-positive presentation.
+- Frames 0519 and 0524: possible editor ribbon; unknown. Both were manually
+  marked duplicates in the original full-frame review.
+- Frame 0708: green-bordered, pillarboxed 4:3 presentation; shared frame
+  approximately `[299,279,1621,1023]`, final crop
+  `[464,301,1456,1019]`. The same crop is recovered after JPEG quality-85
+  recompression; fresh crop OCR succeeds and source hashes remain unchanged.
+- All eleven earlier benchmark frame proposals and boxes are unchanged.
+  The remaining 64 frames of the new lecture were not provided; whole-lecture
+  crop coverage has not been measured. No real lecture screenshots or personal
+  meeting details are committed as fixtures. Synthetic fixtures cover
+  geometry, compression, dark/editor abstention and label validation.
 
 Keep the report locally with original evidence; manually approve images and
 OCR before study-repository import. No automatic import or Markdown here.
@@ -396,3 +424,4 @@ with complete presentation content.
 
 The priority-zero utility is independent of ASR decoding. Except for ROI-Z0, the ROI APIs, automated review and resource targets in
 this plan remain unimplemented until their respective gates pass.
+

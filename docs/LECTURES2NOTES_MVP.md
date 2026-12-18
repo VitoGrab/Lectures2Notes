@@ -34,11 +34,18 @@ rerunning ASR or slide extraction. It writes crop proposals, fresh crop OCR,
 and a review manifest under `$OUT/slide_roi/`. No original is overwritten;
 unknowns retain their original IDs and timing, but deliberately have no
 proposed image. Inspect `roi_report.json` and the images before export.
+Both the original dark-letterbox profile and a green-bordered share-window
+profile are supported. The latter requires a locally confirmed share label,
+removes the green perimeter, and optionally trims supported symmetric black
+side bars. Dark loading screens and suspected editing ribbons remain unknown.
+Some shared-program UI or dark margins can remain; review is still mandatory.
 A banner overlapping the slide may require trimming and manual recovery of
 obscured content; every crop is marked non-export-eligible pending review.
 This is representative-frame analysis, not a complete layout timeline.
 A zero-candidate report does not stop audio collection. For a fresh analysis,
-select another directory with `--roi-dir slide_roi_v2`. For audio-only
+select another directory with `--roi-dir slide_roi_v2`. This is an isolated
+review result, not an automatic replacement for the runner's default
+`slide_roi` directory. For audio-only
 recordings skip the three visual steps. See Automated_roi.md, section 2A.
 
 The CPU thread override is optional; benchmark it before choosing a default.
@@ -194,9 +201,12 @@ to the existing consumer layout:
         frame_*.jpg
 
 The review table has columns `filename`, `status`, `comment`. Every
-new row starts as `pending`; the operator may mark it `accepted` or
-`rejected` and add a comment (e.g. closing slide). The table records
-decisions; it does not delete images or edit transcript/timestamps.
+new row starts as `pending`; the operator may use `accepted`, `rejected`,
+or their own review statuses such as `keep`, `discard` and `duplicate`.
+The comment is optional (a missing final TSV field is treated as an empty
+comment when validating the review). The table records decisions; it does
+not delete images or edit transcript/timestamps. Full-frame review decisions
+are not silently copied onto newly cropped images.
 Existing review tables are preserved, and mismatched filenames fail
 rather than reset human decisions. Unknown ROI occurrences keep their
 timeline and OCR placeholders but have no image or review row; the
@@ -253,4 +263,5 @@ exam hints and predicted questions. The LXC does not generate Markdown.
 6. Optional speaker diarization and target-speaker extraction for noisy classroom recordings.
 
 Do not upload recordings or meeting UI to third-party services automatically. Do not store recording samples or credentials in Git.
+
 

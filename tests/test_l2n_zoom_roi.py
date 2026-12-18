@@ -1,5 +1,6 @@
 """Synthetic, shareable fixtures for the Zoom representative-frame profile."""
 import hashlib
+import io
 import json
 from pathlib import Path
 
@@ -12,7 +13,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 import crop_zoom_slides as stage
-from zoom_roi import banner_phrase, green_banners, propose
+from zoom_roi import banner_phrase, green_banners, green_share_frames, propose
 
 
 def presentation(shift=0, banner=True):
@@ -57,6 +58,92 @@ class GeometryTests(unittest.TestCase):
         p = propose(im, "", lambda *_: "Oglądasz ekran")
         self.assertEqual(p.status, "unknown")
         self.assertIsNone(p.crop_box)
+
+
+
+def bordered_share(shift=0, kind="letterbox", banner=True):
+    """Entirely synthetic colors/geometry, never a real meeting screenshot."""
+    im = Image.new("RGB", (1000, 600), "#101010")
+    d = ImageDraw.Draw(im)
+    l,t,r,b = 140+shift,150,861+shift,560
+    d.rectangle((l,t,r-1,b-1), fill="black", outline="#67c739", width=3)
+    if kind == "letterbox":
+        d.rectangle((240+shift,t+3,759+shift,b-4), fill="#ffffff")
+        d.rectangle((300+shift,280,650+shift,287), fill="#333333")
+        # A thin annotation in a side bar must not defeat edge support.
+        d.line((800+shift,180,830+shift,250), fill="#6d2864", width=2)
+    elif kind == "wide":
+        d.rectangle((l+3,t+3,r-4,b-4), fill="#dddddd")
+        d.rectangle((l+3,300,l+80,350), fill="#333333")
+    elif kind == "dark":
+        d.rectangle((l+3,t+3,r-4,b-4), fill="#121212")
+        d.rectangle((l+15,260,r-16,310), fill="#cccccc")
+    elif kind == "editor":
+        d.rectangle((l+3,t+3,r-4,t+45), fill="#ac3828")
+        d.rectangle((l+3,t+46,r-4,t+95), fill="#e1e1e1")
+        d.rectangle((l+3,t+96,r-4,b-4), fill="#d0d0d0")
+        d.rectangle((l+250,t+105,r-80,b-32), fill="#ffffff")
+    elif kind == "blank":
+        d.rectangle((l+3,t+3,r-4,b-4), fill="#101010")
+        d.rectangle((450+shift,180,550+shift,185), fill="#cccccc")
+    if banner:
+        d.rectangle((420+shift,t,559+shift,t+15), fill="#25d950")
+        d.rectangle((560+shift,t,620+shift,t+15), fill="#303030")
+    d.rectangle((320,65,490,110), outline="#67c739", width=2)
+    return im
+
+
+class BorderedGeometryTests(unittest.TestCase):
+    def propose(self, im):
+        return propose(im, "", lambda *_: "Oglądasz ekran Test")
+
+    def test_letterbox_both_layouts(self):
+        for shift in (0,-85):
+            with self.subTest(shift=shift):
+                im = bordered_share(shift)
+                p = self.propose(im)
+                self.assertEqual(p.status, "presentation")
+                self.assertEqual(p.reason, "zoom_border_letterboxed_slide_top_trimmed")
+                self.assertEqual(p.shared_area_box, (140+shift,150,861+shift,560))
+                self.assertEqual(p.crop_box, (240+shift,168,760+shift,555))
+                self.assertTrue(p.review_required)
+
+    def test_compressed_letterbox_and_rescaled_frame(self):
+        im = bordered_share().resize((1500,900), Image.Resampling.BICUBIC)
+        buf = io.BytesIO()
+        im.save(buf,format="JPEG",quality=65)
+        p = self.propose(Image.open(io.BytesIO(buf.getvalue())))
+        self.assertEqual(p.status, "presentation")
+        self.assertEqual(p.reason, "zoom_border_letterboxed_slide_top_trimmed")
+        for actual, expected in zip(p.crop_box, (360,252,1140,832)):
+            self.assertLessEqual(abs(actual-expected), 6)
+
+    def test_blank_and_editing_layout_abstain(self):
+        for kind, reason in (("blank","bordered_dark_or_empty_share"),
+                             ("editor","bordered_possible_editor_ribbon")):
+            with self.subTest(kind=kind):
+                p = self.propose(bordered_share(kind=kind))
+                self.assertEqual((p.status,p.reason,p.crop_box), ("unknown",reason,None))
+                self.assertIsNotNone(p.shared_area_box)
+
+    def test_wide_and_dark_slide_preserve_uncertain_margins(self):
+        for kind in ("wide","dark"):
+            with self.subTest(kind=kind):
+                p = self.propose(bordered_share(kind=kind))
+                self.assertEqual(p.status,"presentation")
+                self.assertEqual(p.reason,"zoom_border_shared_area_top_trimmed")
+                self.assertEqual(p.crop_box,(145,168,856,555))
+
+    def test_frame_without_spatial_banner_is_not_accepted(self):
+        im = bordered_share(banner=False)
+        self.assertEqual(len(green_share_frames(im)),1)
+        p = propose(im, "Oglądasz ekran Test", lambda *_: "Oglądasz ekran Test")
+        self.assertEqual((p.status,p.reason),("unknown","bordered_banner_unconfirmed"))
+        p = propose(bordered_share(), "Oglądasz ekran Test", lambda *_: "unrelated")
+        self.assertEqual((p.status,p.reason),("unknown","bordered_banner_unconfirmed"))
+
+    def test_small_speaker_border_is_not_share_frame(self):
+        self.assertEqual(green_share_frames(presentation(banner=False)), [])
 
 
 def source_fixture(root: Path):

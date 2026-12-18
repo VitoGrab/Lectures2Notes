@@ -158,6 +158,7 @@ def run(root: Path, roi_dir: str = "slide_roi", languages: str = "pol+eng",
                     "timestamp_start": first, "timestamp_end": end,
                     "source_size": [w, h], "status": p.status, "reason": p.reason,
                     "banner_box": p.banner, "presentation_box": p.presentation_box,
+                    "shared_area_box": p.shared_area_box,
                     "crop_box": crop,
                     "normalized_crop_box": [crop[0]/w, crop[1]/h, crop[2]/w, crop[3]/h] if crop else None,
                     "top_trim_px": crop[1]-p.presentation_box[1] if crop else None,
@@ -183,7 +184,7 @@ def run(root: Path, roi_dir: str = "slide_roi", languages: str = "pol+eng",
             write_json(stage / "slides" / "timestamps.json", cropped_timeline)
             write_json(stage / "slides_raw.json", cropped_ocr)
             report = {
-                "schema": 1, "profile": "zoom_browser_dark_letterbox_v1",
+                "schema": 1, "profile": "zoom_browser_share_v2",
                 "state": "review_required" if n_crops else "no_crop_candidates",
                 "complete": True, "coordinate_convention": "half-open LTRB pixels",
                 "representative_frames_only": True, "auto_export": False,

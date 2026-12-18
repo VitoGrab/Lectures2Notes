@@ -1,8 +1,9 @@
 """Conservative Zoom browser screen-share crop proposals for extracted frames.
 
-The banner is positive evidence only. Geometry is inferred from visible outer
-edges, not the legacy hash mask or a fixed aspect ratio. Unknown is never absence.
-This deliberately narrow profile does not certify that a crop is free of overlays.
+The banner is positive evidence only. Geometry is inferred either from a
+supported green share-frame rectangle or from legacy dark-letterbox edges,
+not from the hash mask or a fixed aspect ratio. Unknown is never absence.
+Neither profile certifies that a crop is free of overlays.
 """
 from __future__ import annotations
 
@@ -28,6 +29,7 @@ class Proposal:
     presentation_box: Box | None = None
     crop_box: Box | None = None
     review_required: bool = True
+    shared_area_box: Box | None = None
 
 
 def runs(indices):
@@ -76,14 +78,170 @@ def banner_phrase(text: str) -> bool:
 def read_banner(image: Image.Image, box: Box, languages: str, threads: int) -> str:
     # Upscale the actual label (no neighbouring UI), use stdin, no scratch files.
     crop = ImageOps.autocontrast(image.crop(box).convert('L'))
-    crop = crop.resize((crop.width * 3, crop.height * 3), Image.Resampling.BICUBIC)
-    crop = ImageOps.expand(crop, border=8, fill=255)
-    buf = io.BytesIO()
-    crop.save(buf, format='PNG')
-    proc = subprocess.run(['tesseract', 'stdin', 'stdout', '-l', languages, '--psm', '7'],
-                          input=buf.getvalue(), capture_output=True, check=True,
-                          timeout=30, env=dict(os.environ, OMP_THREAD_LIMIT=str(threads)))
-    return proc.stdout.decode('utf-8', errors='replace')
+    def recognize(im):
+        buf = io.BytesIO()
+        ImageOps.expand(im, border=8, fill=255).save(buf, format='PNG')
+        proc = subprocess.run(['tesseract', 'stdin', 'stdout', '-l', languages, '--psm', '7'],
+                              input=buf.getvalue(), capture_output=True, check=True,
+                              timeout=30, env=dict(os.environ, OMP_THREAD_LIMIT=str(threads)))
+        return proc.stdout.decode('utf-8', errors='replace')
+    first = recognize(crop.resize((crop.width * 3, crop.height * 3), Image.Resampling.BICUBIC))
+    if banner_phrase(first):
+        return first
+    # Small, compressed labels occasionally confuse l/i or other glyphs.
+    # Retry only on the same local crop rather than trusting full-frame OCR.
+    larger = crop.resize((crop.width * 4, crop.height * 4), Image.Resampling.BICUBIC)
+    second = recognize(larger)
+    if banner_phrase(second):
+        return second
+    return recognize(larger.point(lambda v: 255 if v >= 128 else 0))
+
+
+@dataclass(frozen=True)
+class ShareFrame:
+    outer: Box
+    inner: Box  # excludes the detected green bands themselves
+
+
+def green_share_frames(image: Image.Image) -> list[ShareFrame]:
+    """Find large thin four-sided green rectangles with continuous edge support.
+
+    A relaxed green threshold handles compression and antialiased borders.
+    Rectangular geometry alone is not Zoom evidence: propose() also requires
+    a localized share-banner phrase at the upper edge.
+    """
+    w, h = image.size
+    rgb = np.asarray(image.convert('RGB'), dtype=np.int16)
+    r, g, b = rgb.transpose(2, 0, 1)
+    mask = ((g >= 100) & (g-r >= 24) & (g-b >= 24)
+            & (g*5 > r*6) & (g*5 > b*6))
+    # Thin coherent bands, not broad green artwork. A full-size share frame
+    # has much longer edges than participant-tile active-speaker outlines.
+    ys = [(a, b) for a, b in runs(np.flatnonzero(mask.sum(axis=1) >= .28*w))
+          if b-a <= max(3, .012*h)]
+    xs = [(a, b) for a, b in runs(np.flatnonzero(mask.sum(axis=0) >= .27*h))
+          if b-a <= max(3, .012*w)]
+    if len(ys) > 16 or len(xs) > 16:
+        return []
+    frames = []
+    for i, (x0, x1) in enumerate(xs):
+        for x2, x3 in xs[i+1:]:
+            width = x3-x0
+            if width < .40*w:
+                continue
+            for j, (y0, y1) in enumerate(ys):
+                for y2, y3 in ys[j+1:]:
+                    height = y3-y0
+                    if height < .35*h or not .9 <= width/height <= 3.2:
+                        continue
+                    if x1 >= x2 or y1 >= y2:
+                        continue
+                    # Top can be hidden by the view-options overlay. Bottom
+                    # and sides must be strongly supported along their spans.
+                    top = mask[y0:y1, x0:x3].any(axis=0).mean()
+                    bottom = mask[y2:y3, x0:x3].any(axis=0).mean()
+                    left = mask[y0:y3, x0:x1].any(axis=1).mean()
+                    right = mask[y0:y3, x2:x3].any(axis=1).mean()
+                    if top >= .70 and min(bottom, left, right) >= .84:
+                        frames.append(ShareFrame((x0,y0,x3,y3), (x1,y1,x2,y2)))
+    return frames
+
+
+def banner_on_frame(banner: Box, frame: ShareFrame, image_height: int) -> bool:
+    x0, y0, x1, y1 = banner
+    l, t, r, _ = frame.outer
+    return (l <= x0 < x1 <= r and abs(y0-t) <= max(4, .018*image_height)
+            and y1 > t and abs((x0+x1)/2-(l+r)/2) <= .16*(r-l))
+
+
+def frame_banners(image: Image.Image, frame: ShareFrame) -> list[Box]:
+    """Find a label immediately below the green top edge if the old mask failed.
+
+    Excluding the thin top band prevents a long frame line from merging into
+    the label detection. The result still requires localized OCR.
+    """
+    w, h = image.size
+    l,t,r,_ = frame.inner
+    a = np.asarray(image.crop((l,t,r,min(h,t+round(.065*h)))).convert('RGB'), dtype=np.int16)
+    red, green, blue = a.transpose(2,0,1)
+    m = (green >= 140) & (green-red >= 65) & (green-blue >= 50)
+    candidates = []
+    for y0,y1 in runs(np.flatnonzero(m.sum(axis=1) >= .055*w)):
+        height = y1-y0
+        if not max(4,.007*h) <= height <= .06*h:
+            continue
+        xs = np.flatnonzero(m[y0:y1].sum(axis=0) >= .32*height)
+        if not len(xs):
+            continue
+        for block in np.split(xs, np.where(np.diff(xs) > max(2, .005*w))[0]+1):
+            x0,x1 = int(block[0]),int(block[-1])+1
+            width = x1-x0
+            if (.07*w <= width <= .55*w and width >= 4*height
+                    and m[y0:y1,x0:x1].mean() >= .65):
+                box = (l+x0,t+y0,l+x1,t+y1)
+                if banner_on_frame(box,frame,h):
+                    candidates.append(box)
+    return candidates[:12]
+
+
+def bordered_geometry(image: Image.Image, banner: Box, frame: ShareFrame) -> Proposal:
+    """Recover a reviewable shared area and, where supported, a letterboxed slide."""
+    w,h = image.size
+    l,t,r,b = frame.inner
+    pad = max(2, round(min(w,h)*.002))
+    top = max(t+pad,banner[3]+pad)
+    bottom = b-pad
+    left,right = l+pad,r-pad
+    def unknown(reason):
+        return Proposal('unknown', reason, banner, shared_area_box=frame.outer)
+    if top-t > .065*h or bottom-top < .30*h or right-left < .30*w:
+        return unknown('bordered_implausible_geometry')
+    gray = np.asarray(image.convert('L'),dtype=np.int16)
+    interior = gray[top:bottom,left:right]
+    # The initial "share started" transition is almost entirely dark, except
+    # for a tiny toast. Do not treat it as a valid slide. A very dark slide
+    # may also abstain; the original always remains available.
+    if np.mean(interior >= 45) < .012:
+        return unknown('bordered_dark_or_empty_share')
+
+    # A conspicuous red Office ribbon followed by gray controls is a
+    # conservative unsupported editing-layout cue, not a proof of PowerPoint.
+    # Do not publish the whole ribbon/thumbnail pane as a presentation.
+    a = np.asarray(image.crop((left,top,right,bottom)).convert('RGB'),dtype=np.int16)
+    red,green,blue = a.transpose(2,0,1)
+    ribbon = (red >= 110) & (red-green >= 40) & (red-blue >= 40)
+    nh = len(a)
+    ribbon_rows = ribbon[:max(1,round(.09*nh))].mean(axis=1)
+    toolbar = a[round(.09*nh):round(.21*nh)]
+    neutral = (toolbar.max(axis=2)-toolbar.min(axis=2) <= 18) & (toolbar.mean(axis=2) >= 120)
+    if np.mean(ribbon_rows >= .60) >= .30 and neutral.mean() >= .65:
+        return unknown('bordered_possible_editor_ribbon')
+
+    # Optional symmetric black side bars. Require near-edge dark columns
+    # and direct long contrast at each inner edge. If this is not supported
+    # keep the whole shared area instead of cutting dark slide content.
+    sample = interior[max(1,round(.025*len(interior))):-max(1,round(.025*len(interior)))]
+    dark = (sample < 30).mean(axis=0) >= .90
+    non_dark = np.flatnonzero(~dark)
+    reason = 'zoom_border_shared_area_top_trimmed'
+    if len(non_dark):
+        n = len(dark)
+        a0,a1 = int(non_dark[0]),int(non_dark[-1])+1
+        lw,rw = a0,n-a1
+        step = max(2,round(w*.003))
+        if (min(lw,rw) >= .015*n and abs(lw-rw) <= .08*n
+                and a1-a0 >= .45*n and min(lw,rw) >= step
+                and a1-a0 >= 2*step):
+            before = np.median(sample[:,a0-step:a0],axis=1)
+            after = np.median(sample[:,a0:a0+step],axis=1)
+            before_r = np.median(sample[:,a1-step:a1],axis=1)
+            after_r = np.median(sample[:,a1:a1+step],axis=1)
+            if (np.mean((before < 30) & (after-before >= 22)) >= .55
+                    and np.mean((after_r < 30) & (before_r-after_r >= 22)) >= .55):
+                left,right = left+a0,left+a1
+                reason = 'zoom_border_letterboxed_slide_top_trimmed'
+    return Proposal('presentation',reason,banner,(left,t,right,b),(left,top,right,bottom),
+                    shared_area_box=frame.outer)
 
 
 def geometry(image: Image.Image, banner: Box) -> Proposal:
@@ -159,6 +317,25 @@ def geometry(image: Image.Image, banner: Box) -> Proposal:
 
 def propose(image: Image.Image, full_ocr: str, ocr: Callable[[Image.Image, Box], str]) -> Proposal:
     candidates = green_banners(image)
+    frames = green_share_frames(image)
+    # Prefer the explicit share rectangle to incidental contrast transitions.
+    # Only use a rectangle which actually meets a locally recognized banner.
+    if frames:
+        anchored = [(frame, box) for frame in frames for box in candidates
+                    if banner_on_frame(box, frame, image.height)]
+        for frame in frames:
+            if not any(f == frame for f, _ in anchored):
+                anchored.extend((frame, box) for box in frame_banners(image, frame))
+        confirmed = [(frame, box) for frame, box in anchored
+                     if banner_phrase(ocr(image, box))]
+        if len(confirmed) == 1:
+            frame, box = confirmed[0]
+            return bordered_geometry(image, box, frame)
+        if confirmed:
+            return Proposal('unknown', 'bordered_ambiguous_share_frame')
+        # Don't fall through to the dark-letterbox heuristic when the new
+        # border is present but its associated evidence is insufficient.
+        return Proposal('unknown', 'bordered_banner_unconfirmed')
     if not candidates:
         return Proposal('unknown', 'no_green_banner')
     confirmed = []

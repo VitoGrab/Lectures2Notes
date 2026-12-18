@@ -109,6 +109,15 @@ class BundleTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "crop hash"):
             slide_files(self.root, "zoom")
 
+    def test_review_without_trailing_comment_is_preserved(self):
+        fixture(self.root)
+        prepare_review(self.root, "zoom")
+        review = self.root / "slide_roi/slides/review.tsv"
+        edited = "filename\tstatus\tcomment\nframe_0001.jpg\tkeep\n"
+        review.write_text(edited)
+        prepare_review(self.root, "zoom")
+        self.assertEqual(review.read_text(), edited)
+
     def test_mismatched_review_is_never_overwritten(self):
         fixture(self.root)
         review = self.root / "slide_roi/slides/review.tsv"
@@ -138,3 +147,4 @@ class BundleTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
