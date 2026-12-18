@@ -1,0 +1,159 @@
+"""Integration tests with mocked inference commands and a filesystem-backed NAS."""
+from __future__ import annotations
+
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+MEDIA = "Lecture 2026-01-02.mkv"
+DATE = "2026-01-02"
+
+MOCK_PYTHON = r'''
+import os, subprocess, sys
+from pathlib import Path
+sys.path.insert(0, os.environ["L2N_TESTS"])
+from test_l2n_lecture_export import fixture, AUDIT_FILES
+script = Path(sys.argv[1]).name
+args = sys.argv[2:]
+with open(os.environ["L2N_TRACE"], "a") as f:
+    f.write(script + "\n")
+if script == "lecture_export.py":
+    sys.exit(subprocess.call([sys.executable, sys.argv[1], *args]))
+if script == "extract_slides.py":
+    root = Path(args[args.index("--output-dir")+1])
+    source = (root / "source.txt").read_bytes()
+    fixture(root)
+    (root / "source.txt").write_bytes(source)
+    (root / "slide_roi").rename(root / "mock_roi")
+elif script == "crop_zoom_slides.py":
+    root = Path(args[0])
+    (root / "mock_roi").rename(root / "slide_roi")
+elif script == "chunked_transcribe.py":
+    root = Path(args[args.index("--output-dir")+1])
+    for name in ("transcript.json", "transcript.txt", "asr_suspects.json"):
+        (root / name).write_text("test")
+    (root / "asr_audit").mkdir(exist_ok=True)
+    for name in AUDIT_FILES:
+        (root / "asr_audit" / name).write_text("audit")
+'''
+
+MOCK_SMB = r'''
+import os, shlex, shutil, sys, tarfile
+from pathlib import Path
+args = sys.argv[1:]
+base = Path(os.environ["L2N_NAS"])
+directory = base / args[args.index("-D")+1].replace("\\", "/")
+if "-Tx" in args:
+    if os.environ.get("L2N_FAIL_UPLOAD") == "1":
+        sys.exit(5)
+    with tarfile.open(args[args.index("-Tx")+1]) as tar:
+        tar.extractall(directory)
+    sys.exit(0)
+cmd = shlex.split(args[args.index("-c")+1])
+if cmd[0] == "get":
+    shutil.copyfile(directory / cmd[1], cmd[2])
+elif cmd[0] == "mkdir":
+    (directory / cmd[1]).mkdir()
+elif cmd[0] == "rename":
+    target = directory / cmd[2]
+    if target.exists():
+        sys.exit(6)
+    (directory / cmd[1]).rename(target)
+elif cmd[0] == "setmode":
+    assert (directory / cmd[1]).is_file()
+else:
+    raise RuntimeError(cmd)
+'''
+
+
+class ProcessTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        (self.repo / "scripts").mkdir()
+        shutil.copyfile(REPO / "process-lecture.sh", self.repo / "process-lecture.sh")
+        shutil.copyfile(REPO / "scripts/lecture_export.py", self.repo / "scripts/lecture_export.py")
+        self.base = self.root / "data"
+        self.nas = self.root / "nas"
+        (self.nas / "incoming").mkdir(parents=True)
+        (self.nas / "outgoing").mkdir()
+        (self.nas / "incoming" / MEDIA).write_bytes(b"mock media")
+        auth = self.root / "auth"
+        auth.touch()
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        for name, body in (("mock-python", MOCK_PYTHON), ("smbclient", MOCK_SMB)):
+            p = bin_dir / name
+            p.write_text("#!" + sys.executable + "\n" + body)
+            p.chmod(0o755)
+        self.trace = self.root / "trace"
+        self.env = dict(os.environ, PATH=str(bin_dir)+os.pathsep+os.environ["PATH"],
+                        L2N_TESTS=str(REPO / "tests"), L2N_TRACE=str(self.trace), L2N_NAS=str(self.nas),
+                        PYTHONDONTWRITEBYTECODE="1")
+        (self.repo / ".env").write_text("\n".join(f"{k}={shlex.quote(str(v))}" for k, v in {
+            "BASE": self.base, "AUTH": auth, "SMB_SHARE": "//test/share",
+            "SMB_DIR": "incoming", "SMB_OUTPUT": "outgoing",
+            "PYTHON": bin_dir / "mock-python", "SCRATCH_DIR": self.root,
+        }.items())+"\n")
+
+    def run_job(self, media=MEDIA, **kwargs):
+        return subprocess.run(["bash", str(self.repo / "process-lecture.sh"), media],
+                              env=dict(self.env, **kwargs), capture_output=True, text=True, timeout=30)
+
+    def test_video_order_and_resume(self):
+        run = self.run_job(L2N_FAIL_UPLOAD="1")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertTrue((self.base / "input" / MEDIA).exists())
+        self.assertFalse((self.nas / "outgoing" / DATE).exists())
+        report = self.base / "work" / DATE / "slide_roi/slides/review.tsv"
+        report.write_text("filename\tstatus\tcomment\nframe_0001.jpg\trejected\tclosing\n")
+        stages = self.trace.read_text().splitlines()
+        for a, b in zip(("extract_slides.py", "quick_ocr.py", "crop_zoom_slides.py",
+                         "chunked_transcribe.py", "audit_asr.py"),
+                        ("quick_ocr.py", "crop_zoom_slides.py", "chunked_transcribe.py",
+                         "audit_asr.py", "flag_asr_review.py")):
+            self.assertLess(stages.index(a), stages.index(b))
+        run = self.run_job()
+        self.assertEqual(run.returncode, 0, run.stdout+run.stderr)
+        self.assertEqual(self.trace.read_text().count("chunked_transcribe.py"), 1)
+        self.assertFalse((self.base / "input" / MEDIA).exists())
+        remote = self.nas / "outgoing" / DATE
+        self.assertEqual((remote / "slides/frame_0001.jpg").read_bytes(), b"crop")
+        self.assertIn("rejected", (remote / "slides/review.tsv").read_text())
+        self.assertFalse((remote / "slides/frame_0002.jpg").exists())
+        self.assertTrue((self.base / "work" / DATE / "status/completed.done").exists())
+        # Completed jobs must not overwrite review changes on the server.
+        (remote / "slides/review.tsv").write_text("human edit")
+        self.assertEqual(self.run_job().returncode, 0)
+        self.assertEqual((remote / "slides/review.tsv").read_text(), "human edit")
+
+    def test_existing_remote_date_not_replaced(self):
+        remote = self.nas / "outgoing" / DATE
+        remote.mkdir()
+        (remote / "review.txt").write_text("existing review")
+        run = self.run_job()
+        self.assertNotEqual(run.returncode, 0)
+        self.assertEqual((remote / "review.txt").read_text(), "existing review")
+        self.assertTrue((self.base / "input" / MEDIA).exists())
+
+    def test_audio_skips_visual_stages(self):
+        media = "Audio 02.01.2026.m4a"
+        (self.nas / "incoming" / media).write_bytes(b"audio")
+        run = self.run_job(media=media)
+        self.assertEqual(run.returncode, 0, run.stdout+run.stderr)
+        self.assertNotIn("extract_slides.py", self.trace.read_text())
+        self.assertNotIn("crop_zoom_slides.py", self.trace.read_text())
+        self.assertFalse((self.nas / "outgoing" / DATE / "slides").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

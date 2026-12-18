@@ -1,6 +1,11 @@
 # Machine-specific config — copy config.example.yaml to config.yaml and edit.
 config.yaml
 
+# Local shell configuration (may contain infrastructure paths or secrets).
+.env
+.env.*
+!.env.example
+
 # Python
 __pycache__/
 *.py[cod]
@@ -39,3 +44,4 @@ ocr_bench/report.md
 Thumbs.db
 .idea/
 .vscode/
+

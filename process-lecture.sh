@@ -1,0 +1,217 @@
+#!/usr/bin/env bash
+# Run a resumable local lecture job and publish a review bundle to a private NAS.
+set -Eeuo pipefail
+
+cd -- "$(dirname -- "$(realpath -- "$0")")"
+REPO="$PWD"
+MEDIA="${1:?Usage: $0 <filename>}"
+[[ $# == 1 ]] || { echo "Usage: $0 <filename>" >&2; exit 2; }
+STAGE="Initialization"
+STATUS=""
+
+fail() {
+    printf '[ERROR] %s\n' "$*" >&2
+    exit 1
+}
+
+on_error() {
+    local rc=$?
+    if [[ -n "$STATUS" && -d "$STATUS" ]]; then
+        printf '%s | %s | Exit: %s\n' "$(date -Iseconds)" "$STAGE" "$rc" > "$STATUS/error"
+    fi
+    printf '\n[ERROR] %s | Stage: %s | Exit: %s\n' "$MEDIA" "$STAGE" "$rc" >&2
+    exit "$rc"
+}
+trap on_error ERR
+
+# This is a trusted local Bash configuration file, never a downloaded file.
+ENV_FILE="${LECTURE_ENV_FILE:-$REPO/.env}"
+[[ -f "$ENV_FILE" && -r "$ENV_FILE" ]] || fail "Copy .env.example to .env (or set LECTURE_ENV_FILE)"
+# shellcheck source=/dev/null
+source "$ENV_FILE"
+: "${BASE:?Set BASE in the configuration file}"
+: "${AUTH:?Set AUTH in the configuration file}"
+: "${SMB_SHARE:?Set SMB_SHARE in the configuration file}"
+: "${SMB_DIR:?Set SMB_DIR in the configuration file}"
+: "${SMB_OUTPUT:?Set SMB_OUTPUT in the configuration file}"
+AUTH="$(realpath -m -- "$AUTH")"
+INPUT="${INPUT:-$BASE/input}"
+WORK="${WORK:-$BASE/work}"
+PYTHON="${PYTHON:-$REPO/.venv/bin/python}"
+SCRATCH_DIR="${SCRATCH_DIR:-/dev/shm}"
+ROI_MODE="${ROI_MODE:-zoom}"
+SLIDE_INTERVAL="${SLIDE_INTERVAL:-1}"
+SLIDE_ROI="${SLIDE_ROI:-0.25 0.27 0.75 0.935}"
+OCR_LANGUAGES="${OCR_LANGUAGES:-pol+eng}"
+OCR_PSM="${OCR_PSM:-11}"
+OCR_THREADS="${OCR_THREADS:-4}"
+
+[[ "$ROI_MODE" == zoom || "$ROI_MODE" == off ]] || fail "ROI_MODE must be zoom or off"
+read -r -a ROI_ARGS <<< "$SLIDE_ROI"
+[[ ${#ROI_ARGS[@]} == 4 ]] || fail "SLIDE_ROI must contain four numbers"
+
+# SMB command strings are not shell commands. Reject command delimiters too.
+[[ "$MEDIA" != */* && "$MEDIA" != *\\* && "$MEDIA" != *\"* &&
+   "$MEDIA" != *';'* && "$MEDIA" != *'*'* && "$MEDIA" != *'?'* &&
+   ! "$MEDIA" =~ [[:cntrl:]] ]] || fail "Invalid source filename"
+
+if [[ "$MEDIA" =~ ([0-9]{4})-([0-9]{2})-([0-9]{2}) ]]; then
+    DATE="${BASH_REMATCH[1]}-${BASH_REMATCH[2]}-${BASH_REMATCH[3]}"
+elif [[ "$MEDIA" =~ ([0-9]{2})\.([0-9]{2})\.([0-9]{4}) ]]; then
+    DATE="${BASH_REMATCH[3]}-${BASH_REMATCH[2]}-${BASH_REMATCH[1]}"
+else
+    fail "Cannot detect recording date"
+fi
+[[ "$(date -d "$DATE" +%F)" == "$DATE" ]] || fail "Invalid recording date"
+
+case "${MEDIA,,}" in
+    *.mkv|*.mp4|*.avi|*.mov|*.webm) TYPE=video ;;
+    *.m4a|*.mp3|*.wav|*.aac|*.ogg|*.flac) TYPE=audio ;;
+    *) fail "Unsupported media format" ;;
+esac
+LOCAL="$INPUT/$MEDIA"
+OUT="$WORK/$DATE"
+STATUS="$OUT/status"
+
+mkdir -p "$BASE" "$INPUT" "$OUT"
+exec 9>"$OUT/.lock"
+flock -n 9 || fail "Output directory is locked"
+
+if [[ -f "$OUT/source.txt" ]]; then
+    [[ "$(cat "$OUT/source.txt")" == "$MEDIA" ]] || fail "Output belongs to another recording: $OUT"
+elif [[ -n "$(find "$OUT" -mindepth 1 -maxdepth 1 ! -name .lock -print -quit)" ]]; then
+    fail "Existing output without source identifier"
+fi
+mkdir -p "$STATUS"
+printf '%s\n' "$MEDIA" > "$OUT/source.txt"
+
+echo "[START] $MEDIA"
+echo "[TYPE]  $TYPE"
+echo "[OUT]   $OUT"
+
+if [[ -f "$STATUS/completed.done" ]]; then
+    echo "[SKIP] Recording already completed"
+    exit 0
+fi
+
+# Bind a partial job to its visual settings and source/destination locations.
+# The auth file's contents are never stored. Old partial jobs get a profile
+# on first invocation; their existing stage markers are still honored.
+profile="$(printf '%q\n' "$SMB_SHARE" "$SMB_DIR" "$SMB_OUTPUT" "$INPUT" "$ROI_MODE" \
+                  "$SLIDE_INTERVAL" "$SLIDE_ROI" "$OCR_LANGUAGES" "$OCR_PSM" "$OCR_THREADS")"
+if [[ -f "$STATUS/process-profile" ]]; then
+    [[ "$(cat "$STATUS/process-profile")" == "$profile" ]] ||
+        fail "Job configuration changed; use the original configuration or a separate WORK directory"
+else
+    printf '%s\n' "$profile" > "$STATUS/process-profile.tmp"
+    mv -- "$STATUS/process-profile.tmp" "$STATUS/process-profile"
+fi
+rm -f -- "$STATUS/error"
+
+run_stage() {
+    local name="$1"
+    shift
+    STAGE="$name"
+    if [[ -f "$STATUS/$name.done" ]]; then
+        printf '[SKIP] %s\n' "$name"
+        return 0
+    fi
+    printf '\n[RUNNING] %s\n' "$name"
+    date -Iseconds > "$STATUS/$name.running"
+    "$@"
+    date -Iseconds > "$STATUS/$name.done.tmp"
+    mv -- "$STATUS/$name.done.tmp" "$STATUS/$name.done"
+    rm -f -- "$STATUS/$name.running"
+    printf '[OK] %s\n' "$name"
+}
+
+download_media() {
+    if [[ -s "$LOCAL" ]]; then
+        echo "[INFO] Reusing local source"
+        return 0
+    fi
+    rm -f -- "$LOCAL.part"
+    (
+        cd "$INPUT"
+        smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_DIR" \
+            -c "get \"$MEDIA\" \"$MEDIA.part\""
+    )
+    test -s "$LOCAL.part"
+    mv -- "$LOCAL.part" "$LOCAL"
+}
+
+run_roi() {
+    # The crop stage publishes atomically. A crash after publication but before
+    # the shell marker is recoverable only when every required hash matches.
+    if [[ ! -e "$OUT/slide_roi" && ! -L "$OUT/slide_roi" ]]; then
+        "$PYTHON" scripts/crop_zoom_slides.py "$OUT" \
+            --languages "$OCR_LANGUAGES" --psm "$OCR_PSM" --ocr-threads "$OCR_THREADS"
+    fi
+    "$PYTHON" scripts/lecture_export.py verify-roi "$OUT"
+}
+
+export_to_nas() (
+    set -Eeuo pipefail
+    ARCHIVE=$(mktemp "$BASE/.export-${DATE}-XXXXXX.tar")
+    trap 'rm -f -- "$ARCHIVE"' EXIT
+    REMOTE_STAGE="l2n-upload-${ARCHIVE##*.export-}"
+    REMOTE_STAGE="${REMOTE_STAGE%.tar}"
+    "$PYTHON" scripts/lecture_export.py archive "$OUT" \
+        --media-type "$TYPE" --roi-mode "$ROI_MODE" --archive "$ARCHIVE"
+
+    echo "[INFO] Uploading review bundle to temporary NAS directory: $REMOTE_STAGE"
+    smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT" -c "mkdir \"$REMOTE_STAGE\""
+    smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT\\$REMOTE_STAGE" -Tx "$ARCHIVE"
+
+    if [[ "$TYPE" == video ]]; then
+        local members file
+        members=$(tar -tf "$ARCHIVE")
+        # Clear SYSTEM only on files actually present in the archive.
+        while IFS= read -r file; do
+            [[ "$file" =~ ^slides/(frame_[0-9]+\.jpg|timestamps\.json|review\.tsv)$ ]] || continue
+            smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT\\$REMOTE_STAGE\\slides" \
+                -c "setmode \"${file##*/}\" -s"
+        done <<< "$members"
+    fi
+
+    # No -f: a preexisting date directory (possibly already reviewed) must
+    # not be replaced. If publication fails, the temporary upload remains
+    # for inspection and the local recording is not removed.
+    smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT" \
+        -c "rename \"$REMOTE_STAGE\" \"$DATE\""
+    echo "[INFO] Export finished"
+)
+
+# After a successful export, a restart during cleanup must not re-download
+# the media or overwrite a review edited on the NAS.
+if [[ ! -f "$STATUS/export.done" ]]; then
+    [[ -r "$AUTH" ]] || fail "SMB authentication file is not readable"
+    [[ -x "$PYTHON" ]] || fail "Python interpreter is not executable: $PYTHON"
+    command -v smbclient >/dev/null || fail "smbclient is required"
+    [[ -d "$SCRATCH_DIR" && -w "$SCRATCH_DIR" ]] || fail "Scratch directory is not writable"
+    [[ -s "$LOCAL" ]] || rm -f -- "$STATUS/download.done"
+    run_stage download download_media
+
+    if [[ "$TYPE" == video ]]; then
+        run_stage slides "$PYTHON" scripts/extract_slides.py "$LOCAL" \
+            --output-dir "$OUT" --interval "$SLIDE_INTERVAL" \
+            --roi "${ROI_ARGS[@]}" --scratch-dir "$SCRATCH_DIR"
+        run_stage ocr "$PYTHON" scripts/quick_ocr.py "$OUT" \
+            --backend tesseract --languages "$OCR_LANGUAGES" --psm "$OCR_PSM" --ocr-threads "$OCR_THREADS"
+        if [[ "$ROI_MODE" == zoom ]]; then
+            run_stage roi run_roi
+        fi
+        # Distinct marker from the old full-frame slide_review stage.
+        run_stage prepare_review "$PYTHON" scripts/lecture_export.py review "$OUT" --roi-mode "$ROI_MODE"
+    fi
+
+    run_stage asr "$PYTHON" scripts/chunked_transcribe.py "$LOCAL" \
+        --output-dir "$OUT" --scratch-dir "$SCRATCH_DIR"
+    run_stage audit "$PYTHON" scripts/audit_asr.py "$OUT"
+    run_stage review "$PYTHON" scripts/flag_asr_review.py --dir "$OUT"
+    run_stage export export_to_nas
+fi
+
+run_stage cleanup rm -f -- "$LOCAL"
+date -Iseconds > "$STATUS/completed.done"
+printf '\n[SUCCESS] %s\n[OUTPUT] %s\n[NAS] %s\\%s\n' "$MEDIA" "$OUT" "$SMB_OUTPUT" "$DATE"

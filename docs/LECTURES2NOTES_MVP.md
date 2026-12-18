@@ -136,6 +136,100 @@ Test:
 
     .venv/bin/python -m unittest discover -s tests -p 'test_l2n_asr*.py' -v
 
+## Automated lecture collection from SMB
+
+`process-lecture.sh` is the opt-in local LXC runner. It requires Bash,
+GNU coreutils, flock, tar, smbclient and the existing Python environment.
+Copy `.env.example` to `.env` and edit the storage paths, SMB locations
+and authentication-file path. The file is sourced as trusted Bash
+configuration; never source an untrusted file. Keep the actual credentials
+in a separate restricted authentication file (e.g. mode 0600), not Git.
+The `.env` file and alternate `.env.*` profiles are ignored; the example
+is tracked. For multiple subjects, select an absolute configuration path
+with `LECTURE_ENV_FILE=/path/to/profile.env` and use distinct WORK
+directories if different recordings share a date.
+
+    cp .env.example .env
+    chmod 600 .env
+    # Edit .env and create the configured SMB output parent directory.
+    ./process-lecture.sh "lecture 2026-01-02.mkv"
+
+The date is read from YYYY-MM-DD or DD.MM.YYYY in the filename. One distinct
+recording per date is supported in each WORK directory; the runner refuses
+to mix different recordings. Input is copied from SMB into an atomic local
+download. Source recordings on the NAS are not altered. Concurrent runs
+for the same local job are locked. Stage completion is tracked under
+`WORK/DATE/status/`. A partial job must use the same source/destination
+and visual settings. Retrying preserves completed stages and review
+decisions. An old completed job is not retroactively recropped or
+re-exported; use a separate work/output destination for a new job if needed.
+
+Video stages: extraction (legacy hash ROI), full-frame OCR, optional Zoom
+ROI crop and fresh OCR, slide review queue, chunked ASR, ASR audit, ASR
+review flags, NAS publication, local input cleanup. Audio-only files
+skip all visual stages. The default `ROI_MODE=zoom` uses the experimental
+representative-frame crop; `ROI_MODE=off` explicitly prepares full-frame
+images instead (review for meeting UI and personal data before further
+sharing). No automatic slide approval or deduplication is performed.
+The runner accepts a valid already-published ROI result after a crash,
+but verifies its source/crop hashes rather than silently reusing stale
+or manually changed images. If validation fails, inspect the existing
+ROI result; do not delete the original evidence.
+
+For a Zoom job, the local `slide_roi/slides/review.tsv` covers only actual
+crop images. The NAS review bundle intentionally maps the ROI artifacts
+to the existing consumer layout:
+
+    DATE/
+      source.txt
+      transcript.json
+      transcript.txt
+      asr_suspects.json
+      asr_audit/
+      roi_report.json
+      slides_raw.json
+      slides/
+        timestamps.json
+        review.tsv
+        frame_*.jpg
+
+The review table has columns `filename`, `status`, `comment`. Every
+new row starts as `pending`; the operator may mark it `accepted` or
+`rejected` and add a comment (e.g. closing slide). The table records
+decisions; it does not delete images or edit transcript/timestamps.
+Existing review tables are preserved, and mismatched filenames fail
+rather than reset human decisions. Unknown ROI occurrences keep their
+timeline and OCR placeholders but have no image or review row; the
+full-frame originals are in local WORK. Zero candidates produces a
+header-only table and still collects audio. Inspect the report for any
+content needing manual crop recovery. The crop report's per-frame
+`export_eligible=false` remains unchanged: the NAS is a **private review
+queue**, not an approved study-repository package. Only human-approved
+images should be transferred to the study repository.
+
+The bundle is an explicit allowlist, not a copy of the complete working
+directory: full-frame screenshots/OCR (Zoom mode), ASR chunk checkpoints,
+raw media, logs and other intermediate evidence stay local. The NAS
+must permit creating/renaming directories and editing review files.
+The runner uploads into a unique `l2n-upload-*` sibling, applies the
+existing SYSTEM-attribute workaround to the exported slide files,
+then renames the upload into DATE **without** the overwrite flag.
+An existing date directory is never deliberately replaced. A failed
+upload/rename leaves the local source and any remote partial directory
+for inspection; the runner does not delete remote directories. If a
+network failure occurs after server-side rename but before the local
+completion marker, verify the existing NAS bundle manually before
+resolving the job; subsequent attempts will refuse to replace it.
+Only a reported successful publication triggers local-source cleanup.
+No live NAS integrity check or server-side checksum verification is
+performed; keep the local work evidence. Do not run automatic sync into
+a public study repository.
+
+Tests (synthetic artifacts and mocked inference/SMB integration):
+
+    .venv/bin/python -m unittest discover -s tests -p test_l2n_lecture_export.py -v
+    .venv/bin/python -m unittest discover -s tests -p test_l2n_process_lecture.py -v
+
 ## Near-term data collection
 
 Keep `transcript.json`, `transcript.txt`, `asr_suspects.json`, the ASR audit pack when applicable,
@@ -159,3 +253,4 @@ exam hints and predicted questions. The LXC does not generate Markdown.
 6. Optional speaker diarization and target-speaker extraction for noisy classroom recordings.
 
 Do not upload recordings or meeting UI to third-party services automatically. Do not store recording samples or credentials in Git.
+
