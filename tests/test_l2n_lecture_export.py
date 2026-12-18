@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from lecture_export import AUDIT_FILES, build_archive, prepare_review, slide_files
+from lecture_export import AUDIT_FILES, build_archive, build_roi_archive, prepare_review, slide_files
 
 
 def write_json(path, data):
@@ -97,6 +97,36 @@ class BundleTests(unittest.TestCase):
         build_archive(self.root, self.archive, "video", "zoom")
         with tarfile.open(self.archive) as tar:
             self.assertFalse(any(n.endswith(".jpg") for n in tar.getnames()))
+
+    def test_private_nas_retains_both_representations(self):
+        fixture(self.root)
+        prepare_review(self.root, "zoom")
+        prepare_review(self.root, "off")
+        raw_review = self.root / "slides/review.tsv"
+        edited = "filename\tstatus\tcomment\nframe_0001.jpg\tkeep\nframe_0002.jpg\tdiscard\n"
+        raw_review.write_text(edited)
+        build_archive(self.root, self.archive, "video", "zoom", include_source=True)
+        with tarfile.open(self.archive) as tar:
+            self.assertEqual(tar.extractfile("slides/frame_0001.jpg").read(), b"private screenshot")
+            self.assertEqual(tar.extractfile("slides/frame_0002.jpg").read(), b"private screenshot")
+            self.assertEqual(tar.extractfile("slide_roi/slides/frame_0001.jpg").read(), b"crop")
+            self.assertNotIn("slide_roi/slides/frame_0002.jpg", tar.getnames())
+            self.assertEqual(tar.extractfile("slides/review.tsv").read().decode(), edited)
+            self.assertIn("slide_roi/slides/review.tsv", tar.getnames())
+            self.assertIn("slide_roi/roi_report.json", tar.getnames())
+            self.assertNotIn("chunks/private.txt", tar.getnames())
+        self.assertEqual(raw_review.read_text(), edited)
+
+    def test_roi_archive_is_independent_of_asr(self):
+        fixture(self.root)
+        prepare_review(self.root, "zoom")
+        (self.root / "transcript.json").unlink()
+        build_roi_archive(self.root, self.archive)
+        with tarfile.open(self.archive) as tar:
+            self.assertEqual(set(tar.getnames()), {
+                "slides", "slides/frame_0001.jpg", "slides/timestamps.json",
+                "slides/review.tsv", "slides_raw.json", "roi_report.json"})
+            self.assertEqual(tar.extractfile("slides/frame_0001.jpg").read(), b"crop")
 
     def test_changed_source_or_crop_refuses_reuse(self):
         fixture(self.root)

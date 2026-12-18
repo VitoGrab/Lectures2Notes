@@ -1,7 +1,7 @@
 """Prepare a human-review queue and a private NAS review bundle.
 
-ROI candidates remain unapproved. Unknown frames stay local; their timeline
-and OCR placeholders are included, but not their full-frame images or OCR.
+ROI candidates remain unapproved. The crop-only archive omits full-frame
+evidence; the explicitly private NAS archive retains both representations.
 """
 from __future__ import annotations
 
@@ -130,7 +130,24 @@ def prepare_review(root: Path, roi_mode: str) -> None:
         print("[WARN] No slide candidates; timeline retained for manual recovery")
 
 
-def build_archive(root: Path, archive: Path, media_type: str, roi_mode: str) -> None:
+def visual_members(root: Path, roi_mode: str, prefix: str = "",
+                   require_review: bool = True):
+    visual, names = slide_files(root, roi_mode)
+    review = visual / "slides" / "review.tsv"
+    members = [(file_at(visual, name), prefix + name) for name in (
+        "slides/timestamps.json", "slides_raw.json")]
+    if require_review or review.exists() or review.is_symlink():
+        check_review(review, names)
+        members.append((file_at(visual, "slides/review.tsv"), prefix + "slides/review.tsv"))
+    members.extend((file_at(visual, "slides/" + name), prefix + "slides/" + name)
+                   for name in names)
+    if roi_mode == "zoom":
+        members.append((file_at(visual, "roi_report.json"), prefix + "roi_report.json"))
+    return members
+
+
+def build_archive(root: Path, archive: Path, media_type: str, roi_mode: str,
+                  include_source: bool = False) -> None:
     root = root.resolve(strict=True)
     files = [(file_at(root, name), name) for name in (
         "source.txt", "transcript.json", "transcript.txt", "asr_suspects.json")]
@@ -138,16 +155,23 @@ def build_archive(root: Path, archive: Path, media_type: str, roi_mode: str) -> 
               for name in AUDIT_FILES]
     dirs = ["asr_audit"]
     if media_type == "video":
-        visual, names = slide_files(root, roi_mode)
-        check_review(file_at(visual, "slides/review.tsv"), names)
         dirs.append("slides")
-        files.extend((file_at(visual, name), name) for name in (
-            "slides/timestamps.json", "slides/review.tsv", "slides_raw.json"))
-        files.extend((file_at(visual, "slides/" + name), "slides/" + name) for name in names)
-        if roi_mode == "zoom":
-            files.append((file_at(visual, "roi_report.json"), "roi_report.json"))
-    # Explicit allowlist: don't archive media, logs, locks, raw screenshots,
-    # credentials or chunk checkpoints. Local work retains these.
+        if roi_mode == "zoom" and include_source:
+            files.extend(visual_members(root, "off", require_review=False))
+            dirs.extend(("slide_roi", "slide_roi/slides"))
+            files.extend(visual_members(root, "zoom", prefix="slide_roi/"))
+        else:
+            files.extend(visual_members(root, roi_mode))
+    write_archive(archive, dirs, files)
+
+
+def build_roi_archive(root: Path, archive: Path) -> None:
+    """Archive only the validated ROI directory contents, for an existing NAS job."""
+    write_archive(archive, ["slides"], visual_members(root.resolve(strict=True), "zoom"))
+
+
+def write_archive(archive: Path, dirs, files) -> None:
+    # Explicit allowlist: no media, logs, locks, credentials or checkpoints.
     if archive.is_symlink() or not archive.is_file() or archive.stat().st_size != 0:
         raise ValueError("Archive path must be a fresh empty regular file")
     with tarfile.open(archive, "w", format=tarfile.GNU_FORMAT) as tar:
@@ -168,11 +192,13 @@ def build_archive(root: Path, archive: Path, media_type: str, roi_mode: str) -> 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("verify-roi", "review", "archive"))
+    parser.add_argument("action", choices=("verify-roi", "review", "archive", "roi-archive"))
     parser.add_argument("out_dir", type=Path)
     parser.add_argument("--roi-mode", choices=("zoom", "off"), default="zoom")
     parser.add_argument("--media-type", choices=("audio", "video"), default="video")
     parser.add_argument("--archive", type=Path)
+    parser.add_argument("--include-source", action="store_true",
+                        help="Private NAS archive: retain originals and nested slide_roi")
     args = parser.parse_args()
     try:
         if args.action == "verify-roi":
@@ -182,7 +208,11 @@ def main():
         else:
             if args.archive is None:
                 parser.error("--archive is required")
-            build_archive(args.out_dir, args.archive, args.media_type, args.roi_mode)
+            if args.action == "roi-archive":
+                build_roi_archive(args.out_dir, args.archive)
+            else:
+                build_archive(args.out_dir, args.archive, args.media_type, args.roi_mode,
+                              include_source=args.include_source)
     except (OSError, ValueError, KeyError, TypeError, tarfile.TarError) as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 2

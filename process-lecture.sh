@@ -152,12 +152,12 @@ run_roi() {
 
 export_to_nas() (
     set -Eeuo pipefail
-    ARCHIVE=$(mktemp "$BASE/.export-${DATE}-XXXXXX.tar")
+    ARCHIVE=$(mktemp "$SCRATCH_DIR/.export-${DATE}-XXXXXX.tar")
     trap 'rm -f -- "$ARCHIVE"' EXIT
     REMOTE_STAGE="l2n-upload-${ARCHIVE##*.export-}"
     REMOTE_STAGE="${REMOTE_STAGE%.tar}"
     "$PYTHON" scripts/lecture_export.py archive "$OUT" \
-        --media-type "$TYPE" --roi-mode "$ROI_MODE" --archive "$ARCHIVE"
+        --media-type "$TYPE" --roi-mode "$ROI_MODE" --include-source --archive "$ARCHIVE"
 
     echo "[INFO] Uploading review bundle to temporary NAS directory: $REMOTE_STAGE"
     smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT" -c "mkdir \"$REMOTE_STAGE\""
@@ -168,8 +168,9 @@ export_to_nas() (
         members=$(tar -tf "$ARCHIVE")
         # Clear SYSTEM only on files actually present in the archive.
         while IFS= read -r file; do
-            [[ "$file" =~ ^slides/(frame_[0-9]+\.jpg|timestamps\.json|review\.tsv)$ ]] || continue
-            smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT\\$REMOTE_STAGE\\slides" \
+            [[ "$file" =~ ^(slide_roi/)?slides/(frame_[0-9]+\.jpg|timestamps\.json|review\.tsv)$ ]] || continue
+            local folder="${file%/*}"
+            smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT\\$REMOTE_STAGE\\${folder//\//\\}" \
                 -c "setmode \"${file##*/}\" -s"
         done <<< "$members"
     fi
