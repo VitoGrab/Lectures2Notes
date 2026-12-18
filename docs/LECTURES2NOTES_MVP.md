@@ -18,13 +18,28 @@ Pass --scratch-dir /dev/shm to ASR and frame extraction. Each invocation creates
 
 Use the bounded chunk driver for long files. The direct upstream ASR command remains suitable for short files. Its scratch mode uses a new audio directory on each invocation, avoiding cross-input audio reuse. Keep a distinct persistent output directory per recording and do not run concurrent jobs against it.
 
-Example (for a recording no longer than 45 minutes):
-
-    .venv/bin/python scripts/transcribe_video.py "$MEDIA" --output-dir "$OUT" --lang pl --model large-v3-turbo --device cpu --compute-type int8 --no-batched --scratch-dir /dev/shm
+Example (Zoom screen recording no longer than 45 minutes; run the visual
+stages first, then ASR):
 
     .venv/bin/python scripts/extract_slides.py "$MEDIA" --output-dir "$OUT" --interval 1 --roi 0.25 0.27 0.75 0.935 --scratch-dir /dev/shm
 
     .venv/bin/python scripts/quick_ocr.py "$OUT" --backend tesseract --languages pol+eng --psm 11
+
+    .venv/bin/python scripts/crop_zoom_slides.py "$OUT" --languages pol+eng --psm 11
+
+    .venv/bin/python scripts/transcribe_video.py "$MEDIA" --output-dir "$OUT" --lang pl --model large-v3-turbo --device cpu --compute-type int8 --no-batched --scratch-dir /dev/shm
+
+The new Zoom ROI stage is optional and can run on a completed lecture without
+rerunning ASR or slide extraction. It writes crop proposals, fresh crop OCR,
+and a review manifest under `$OUT/slide_roi/`. No original is overwritten;
+unknowns retain their original IDs and timing, but deliberately have no
+proposed image. Inspect `roi_report.json` and the images before export.
+A banner overlapping the slide may require trimming and manual recovery of
+obscured content; every crop is marked non-export-eligible pending review.
+This is representative-frame analysis, not a complete layout timeline.
+A zero-candidate report does not stop audio collection. For a fresh analysis,
+select another directory with `--roi-dir slide_roi_v2`. For audio-only
+recordings skip the three visual steps. See Automated_roi.md, section 2A.
 
 The CPU thread override is optional; benchmark it before choosing a default.
 
@@ -137,7 +152,7 @@ exam hints and predicted questions. The LXC does not generate Markdown.
 ## Follow-up milestones
 
 1. Validate the retrospective ASR audit and structural review flags on a real completed chunked job (priority 0); collect existing source artifacts.
-2. Presentation content crop and optional OCR cleanup; preserve original frames locally (see Automated_roi.md).
+2. Validate the ROI-Z0 Zoom crop proposals on LXC recordings; then improve bounded extraction and timeline-aware ROI (see Automated_roi.md).
 3. Prepare reviewed JSON/TXT and slide inputs for the separate study repository; defer automatic OOM subdivision and further ASR changes until needed.
 4. Web UI for job submission and downloads; optional SMB import/export to NAS.
 5. Optional course classification using recording timestamps and a timetable; explicit handling of ambiguous matches.

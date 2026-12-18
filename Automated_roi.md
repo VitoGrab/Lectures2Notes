@@ -1,6 +1,6 @@
 # Automated presentation ROI — implementation plan
 
-**Status:** reviewed architecture and implementation specification; implementation pending.  
+**Status:** experimental ROI-Z0 Zoom representative-frame crop implemented and locally tested; the full automatic timeline architecture below remains planned.  
 **Target:** `feature/mvp` (reviewed against `6b603c3b2cdd1829363e69e04c72b5ff55b863e5`, 2026-12-18).  
 **Priority:** after priority-zero ASR evidence preservation (see `docs/LECTURES2NOTES_MVP.md`), improve images for approximately a dozen recorded Zoom lectures. Collect existing ASR/OCR/slide artifacts immediately; ROI must not block data collection. Screen-recorded presentations only are on the critical path. Reuse validated ASR artifacts. The separate LLM study project, not the LXC, produces Markdown. This document supersedes the initial ROI proposal.
 
@@ -65,6 +65,79 @@ The 11-group baseline is acceptable as an internal candidate list. A–E must al
 | `scripts/quick_ocr.py: main(), tesseract_text_ex()` | Reads `slides/timestamps.json`, resolves its `filename` inside `slides/`, OCRs that image. `timestamp_start=first_ts`, `timestamp_end=timestamp`; writes `slides_raw.json` with existing OCR/density/confidence fields. Feed verified cropped JPEGs to this path rather than performing full-frame OCR and trying to remove names afterwards. |
 | `scripts/dedup_semantic.py`, `scripts/ground_slides.py`, `scripts/export_web.py` | Downstream stages consume slide filenames and/or time ranges. Semantic dedup must not compensate for unsafe ROI merging, conflate unrelated image-only slides, or erase repeated occurrences. Preserve their schema and test timestamp alignment. |
 | `tests/test_l2n_mvp_foundation.py` | Tests the fixed hash ROI ignoring an outside change and the Tesseract adapter including a literal-quote regression. Add separate ROI coverage; do not weaken existing assertions. |
+
+## 2A. ROI-Z0 — Zoom share-banner fast path (implemented)
+
+This is the first usable, opt-in postprocessing step, not a replacement for the
+later bounded reader and automatic timeline. It runs **after legacy slide
+extraction and full-frame OCR, before audio ASR** for new Zoom screen recordings.
+It can also be run retrospectively without re-extracting frames or re-transcribing.
+For audio-only jobs, skip all visual steps.
+
+```bash
+.venv/bin/python scripts/crop_zoom_slides.py "$OUT" --languages pol+eng --psm 11
+```
+
+- The detector in `scripts/zoom_roi.py` searches for a wide, sufficiently tall
+  saturated green banner (not a thin participant border). Local Tesseract OCR
+  must confirm the Polish “Oglądasz ekran” or English “You are viewing … screen”
+  phrase inside that candidate. Full-frame OCR alone is never sufficient
+  spatial evidence. Presenter names are not required or recorded in the report.
+- Infer left/right, upper/lower presentation edges using dark exterior strips,
+  edge contrast and agreement with the banner position. There is no fixed
+  1920×1080 coordinate system, and the legacy hash mask is not reused as a crop.
+  The initial geometry profile is intentionally restricted to dark-letterboxed
+  browser Zoom layouts. Unsupported layouts, ambiguous edges or unconfirmed
+  labels yield `unknown`, not proven absence.
+- The banner overlaps the presentation in the reference recording. Trim the
+  full-width top strip through the banner's lower edge plus a small margin;
+  record the original estimated boundary and exact trimmed pixels. This is
+  a proposal, not a claim that occluded content has been recovered. All crops
+  require review, especially title/diagram content near the top and potential
+  other overlays. Shared-program controls may still be visible.
+- Keep the original JPEGs, timestamp and OCR JSON byte-for-byte unchanged.
+  Write a separate `slide_roi/` directory, with `slides/` (proposed JPEGs
+  only), `slides/timestamps.json` (all source occurrence IDs and timing),
+  `slides_raw.json` (fresh OCR on proposed crops, explicit
+  `roi_not_proposed` placeholders for unknowns) and `roi_report.json`
+  (half-open source-pixel boxes, normalized crop boxes, reason, top trim,
+  counts, source/output hashes, engine version and review state). Proposal
+  OCR and timestamp rows have `review_required=true` and
+  `export_eligible=false`. Unknown frames remain available in the original
+  `slides/`; no full-frame fallback is copied into the proposal directory.
+- Only proposed final JPEGs and JSON are staged on persistent storage for
+  atomic directory publication. Processing is sequential, one representative
+  image at a time; the label OCR uses an in-memory PNG pipe. No intermediate
+  frame set, audio scratch, model or external service is needed. A failed
+  crop OCR or mismatched/changing inputs aborts publication. A zero-candidate
+  result is explicitly reported and is not an ASR failure. Existing
+  destinations are preserved; use `--roi-dir slide_roi_v2` to rerun.
+  After SIGKILL, a stale hidden staging directory or lock may remain; review
+  and remove it only after confirming the process is no longer active.
+- This stage **cannot discover a slide lost during legacy grouping**, verify
+  the banner at every timestamp, infer exact sharing start/end times, or
+  handle Teams/live-camera recordings. Source intervals remain the original
+  group intervals, not a newly inferred sharing timeline; nothing is removed
+  from audio. The planned ROI-1A/1B/2/3 stages remain necessary for general
+  automatic discovery and higher recall.
+
+Validation (2026-12-18, retained 11-frame benchmark archive, without video):
+six crop proposals (slides 4–9), five unknowns (slides 1–3, 10–11);
+all five presentation states visually retained, including the duplicate
+with chat opened. 1920×1080 source geometry before/after chat:
+`[483,318,1437,1008]` / `[295,318,1250,1008]` (LTRB);
+both have a 25-pixel top trim. Contact-sheet review found no meeting chrome
+in these six candidates; this does not establish a general clean-crop
+guarantee. Original source checksums verified. The test environment has only
+Tesseract English, which recognized the Polish banner on these six examples;
+validate `pol+eng` on the LXC. Seven synthetic regression tests pass:
+
+```bash
+.venv/bin/python -m unittest discover -s tests -p test_l2n_zoom_roi.py -v
+```
+
+Keep the report locally with original evidence; manually approve images and
+OCR before study-repository import. No automatic import or Markdown here.
 
 ## 3. Target pipeline
 
@@ -309,6 +382,7 @@ regenerating a crop or OCR cannot overwrite the notes.
 |---|---|---|
 | 0 | Preserve pre-repair ASR and overlap alternatives | Retrospective audit files from completed chunk jobs; see local MVP doc |
 | Immediate | Collect existing JSON/TXT, OCR and slide data | Local reviewable lecture source packages |
+| Implemented pilot | ROI-Z0 (see section 2A) | Zoom banner-driven representative crop proposals and fresh OCR |
 | Next | ROI-0 and smallest safe ROI-1A/1B path | Bounded extraction, manual/reviewable UI-free crops |
 | Then | ROI-2 / essential ROI-3 | Automatic rectangle suggestions and layout changes |
 | Later | Remaining ROI-4/5 refinements | Reliable cleanup and integrated validation |
@@ -320,6 +394,5 @@ of all layout variants is not required for exam prep. Clean duplicate
 slides are acceptable. The primary visual goal remains UI-free images
 with complete presentation content.
 
-The priority-zero utility is independent of ASR decoding. The ROI APIs,
-automated review and resource targets in this plan remain unimplemented
-until their respective gates pass.
+The priority-zero utility is independent of ASR decoding. Except for ROI-Z0, the ROI APIs, automated review and resource targets in
+this plan remain unimplemented until their respective gates pass.
