@@ -2,17 +2,21 @@
 
 **Status:** reviewed architecture and implementation specification; implementation pending.  
 **Target:** `feature/mvp` (reviewed against `6b603c3b2cdd1829363e69e04c72b5ff55b863e5`, 2026-12-18).  
-**Priority:** next MVP milestone, after the successful bounded ASR run. This document supersedes the initial ROI proposal. The existing ASR implementation is out of scope.
+**Priority:** exam-preparation MVP within the next few days: process approximately a dozen recorded Zoom lectures into clean, portable Markdown study material. Screen-recorded presentations only are on the critical path. The existing bounded ASR implementation is out of scope; reuse its validated artifacts. This document supersedes the initial ROI proposal.
 
 ## 1. Objective and decisions
 
 Extract the actual shared presentation from screen recordings, normalize its geometry before grouping adjacent frames, and run OCR on the presentation rather than the meeting/browser UI. Retain the temporal relationship to the original recording and the ability to audit and recover material.
 
+**The primary visual deliverable is a presentation-only image, with no Zoom/Teams/other meeting application interface, browser chrome, participant tiles/names, chat panels or controls. The number of slide images is not an optimization target for this MVP.** Multiple clean images of the same slide are entirely acceptable. If UI overlaps content and cannot be removed by choosing another authentic frame or a verified crop, retain the original locally and flag the occurrence for review; do not mask, hallucinate or silently clip legitimate presentation content. Shared application/document UI that is itself the subject of the lecturer's demonstration is content, unlike the recording/meeting UI.
+
+The primary user-facing deliverable is a standard UTF-8 Markdown note per lecture, with relative references/embeds to clean cropped slide images, timestamped OCR and corresponding transcript excerpts. A simple subject-level Markdown index groups lectures using operator-supplied metadata. This must work offline without a web UI, a local language model, a database or proprietary Markdown extensions. The immediate aim is gathering reliable study material for an exam, not perfect automated lecture summarization.
+
 The architecture is feasible on the current CPU-only Debian 13 / Python 3.12 LXC. Manual rectangular cropping, bounded sampling and the existing hash comparator are straightforward. Automatic geometry detection is a heuristic problem: a rectangle or a moving area alone is not proof of a presentation. Layout classification and reliable absence detection need more recordings and measured evidence. We will not promise a universal automatic crop or introduce a neural model to complete this milestone.
 
 Non-negotiable decisions:
 
-- **Recall first.** A redundant slide is acceptable; losing a slide, meaningful animation/build, diagram, label or part of a shared document is not. Do not equate equal slide titles, templates, or low OCR density with equal contents.
+- **Clean presentation images and content recall first.** A redundant clean slide is acceptable; losing a slide, meaningful animation/build, diagram, label or part of a shared document is not. No numeric slide-count reduction is required. Do not equate equal slide titles, templates, or low OCR density with equal contents.
 - Keep the existing adjacent-frame hash algorithm as the comparison baseline. Improve geometry and storage first; change content matching only in a separately measured step if necessary.
 - The existing `--roi LEFT TOP RIGHT BOTTOM` remains a detection-only mask. A new content ROI is a distinct concept; it may differ by time and layout.
 - Keep legacy behavior opt-out compatible; new modes are initially explicit opt-in. The local profile continues to sample at **1 second** (not the upstream 15-second default).
@@ -47,7 +51,7 @@ Reference timeline (nominal sample times from `timestamps.json`, with boundaries
 | 17:56 | 17:56 | Exit transition |
 | 17:57 | 17:59 | Meeting exit screen |
 
-The 11-group baseline is acceptable. The aspirational clean result is five slide occurrences, with D covering both layouts, and none of A–E missing. Do not use the target count to force merging or suppress short slides. Preserve the closing slide. Until the automatic classifier is validated, an extra group (including entry/exit) is not a regression if content is intact.
+The 11-group baseline is acceptable as an internal candidate list. A–E must all be represented, with the two versions of D allowed to remain separate. There is deliberately **no target count for the final presentation images**. Entry/exit/UI-only frames can remain in the private candidate list but must not be embedded as presentation images in the study notes. A clean duplicate is fine; an image that contains meeting UI is not eligible. Preserve the closing slide and all content. Use review/override for ambiguous states, not forced merging.
 
 ### Code audit (read from the reviewed branch)
 
@@ -76,7 +80,8 @@ Video (original, retained)
           -> content comparison (existing step + drift rules)
           -> adjacent occurrence + best representative
           -> cropped JPEG + original representative (local audit)
-          -> existing timestamps + ROI metadata -> Tesseract -> grounded export
+          -> existing timestamps + ROI metadata -> Tesseract
+          -> Markdown + relative links to reviewed cropped images
 
 Audio -> existing chunked ASR -> transcript in the same recording timebase
 ```
@@ -155,7 +160,7 @@ Exact option names may be adjusted with tests before implementation; this spec d
 - Keep legacy keys `slide, filename, first_ts, timestamp, time_str, group_size`. Maintain `first_ts` and `timestamp` as the first and last **observed** sample of the occurrence, for existing OCR consumers. Add `representative_ts` explicitly when choosing an earlier/better frame. The filename corresponds to the actual selected sample; the occurrence end must never move backwards just because an earlier image looks sharper. Add explicit `end_exclusive` (next state boundary or duration) and ROI/quality/review references as additive metadata. Update downstream consumers deliberately if/when they adopt the new end field. Test that OCR/grounding still use occurrence times, not representative time.
 - Use the common original recording timeline, not independent zero-based audio/video clocks if the streams have offsets. Preserve the old sample grid on normal inputs; test actual frame timestamps, VFR, initial offsets, short clips, missing frames and EOF. Do not claim sub-second precision from 1-second sampling. Keep the representative time and the true sampled presentation interval distinct.
 - Unknown geometry: retain a local full-frame candidate (or explicit still-available original) and flag it for human review; no automatic deletion and no using uncertain prior geometry. Do not treat unknown as `no_presentation`.
-- Cropped output helps minimize unwanted personal information but is not a privacy guarantee: chat/toasts can overlap content. Originals, uncertain frames and unreviewed full-frame OCR are private local artifacts. A later export should use only reviewed/eligible cropped artifacts and eligible OCR, not the entire output tree; no source media, meeting URLs/credentials, participant lists or unreviewed fallback material are automatically packaged. Keep originals accessible locally for correction.
+- Cropped output helps minimize unwanted personal information but is not a privacy guarantee: chat/toasts can overlap content. Originals, uncertain frames and unreviewed full-frame OCR are private local artifacts. The Markdown export must use only reviewed/eligible cropped artifacts and eligible OCR, not the entire output tree. No meeting UI, source media, meeting URLs/credentials, participant lists or unreviewed fallback material are automatically packaged. Keep originals accessible locally for correction. Review exported images using a local contact sheet (all representatives, with timestamps and the crop/overlay decision), not only the first frame of a layout. Prefer another unoccluded real sample in the same occurrence if available. An unresolved crop is fail-closed for image export: emit an explicit timestamped missing-image/review marker and keep associated transcript text; never quietly embed the full-frame fallback.
 - Record provenance and counts (sampled, grouped, selected, uncertain, suppressed, failed). Stage results in a private work area, validate all referenced files and JSON, then publish a complete result with an atomic manifest/commit marker and protected prior output. A failed stage must not make stale OCR appear current. Refuse collisions with user-supplied files and prevent simultaneous writes to the same output directory. New mode must not quietly accept a truncated stream as complete.
 
 ## 5. Implementation stages and acceptance gates
@@ -169,7 +174,7 @@ Make small, independently testable commits. Each stage reports changed files, co
 - Add synthetic non-personal fixtures: same slide shifted/scaled, identical template with changed bullet, image-only slide, cursor, slide build and short slide. Real Zoom/Teams files and screenshots with identifying UI stay outside Git; use anonymized test fixtures where appropriate.
 - Measure wall time, process RSS, cgroup peak, scratch high-water mark, expected/observed sample count, group count, and OCR anchors. Confirm current Python, FFmpeg and installed `cv2`/NumPy distributions without replacing the working environment. The packaging test requires requirements lists to match `pyproject.toml`.
 
-**Gate:** reproducible 11-group reference (or documented decode differences), 5/5 actual presentation states, confirmed metadata contract and recorded baseline. No performance number for the 1 s ROI path is assumed from the old 5 s measurement.
+**Gate:** reproduce the 11-group reference for comparison (or document decode differences), all actual presentation states retained, confirmed metadata contract and recorded baseline. Group count is diagnostic only. No performance number for the 1 s ROI path is assumed from the old 5 s measurement.
 
 ### ROI-1A — Bounded frame reader and grouping, no new ROI inference
 
@@ -186,7 +191,7 @@ Make small, independently testable commits. Each stage reports changed files, co
 - Publish cropped representatives and originals, preserving the existing OCR schema, filenames and occurrence times. Run the existing Tesseract backend against the cropped images.
 - Use explicitly annotated content rectangles for the initial benchmark, not the old central detection ROI. Keep the full-slide illustrations, labels and closing screen.
 
-**Gate:** 5/5 states retained, no clipping after manual crop, no browser/participant text from normal cropped content, meaningful OCR anchors recovered. Synthetic identical translated/rescaled slide should remain one occurrence when correctly normalized; synthetic same-template changed body must remain distinct. If a chat resize creates one extra occurrence, accept it temporarily rather than raise thresholds globally. Do not pass manual crop tests by stripping off legitimate footer or border text.
+**Gate:** all five reference states retained, no clipping after manual crop, no meeting/browser UI in any eligible image, meaningful OCR anchors recovered. A synthetic identical translated/rescaled slide may remain as two clean images; synthetic same-template changed body must remain distinct. Accept clean duplicates from chat resize rather than raise thresholds globally. Do not pass manual crop tests by stripping off legitimate footer or border text. A fixed rectangle is enough for a stable layout; provide timed manual overrides for additional layouts rather than waiting for perfect automation.
 
 ### ROI-2 — Automatic candidate geometry and evidence (screen recordings)
 
@@ -196,9 +201,9 @@ Start with generic shared-screen geometry; Zoom/Teams profiles are optional hint
 2. Use spatial boundaries (persistent horizontal/vertical edges, Canny, contour/line candidates and rectangle proposals), texture/edge structure and surrounding UI/letterbox patterns. Include a full-frame candidate. A background motion map is auxiliary: persistent motion may belong to a webcam, and a slide may stay unchanged for most of a lecture. Use two timescales: transient/frequent motion versus intermittent coherent content changes. Compute evidence in local layout windows; don't combine unrelated geometries into a single global mask.
 3. Score candidates using boundary support, temporal consistency, area, content coverage, plausibility and ambiguity versus the next-best candidate. Treat aspect ratio/centrality as soft priors only, and penalize candidates that cut text/visible content or correspond to a participant tile, interior chart, browser chrome or window frame. Use a conservative enclosing rectangle where multiple close boundary candidates remain plausible. Record reasons, rejected candidates and score margin; a heuristic confidence is not a probability.
 4. Optional geometry profiles (`layouts/*.json`) describe expected relative ROI, tolerances and optional contextual clues for meeting layouts. Calibrate only on available reference recordings; never hardcode guessed Teams coordinates. Do not rely on exact UI screenshot/template matching, theme or brand recognition. A useful presentation may be a document, application, whiteboard or desktop rather than a 16:9 slide.
-5. Produce candidate geometry/evidence first, **shadow mode**: report how automatic geometry compares to manual/reviewed boxes before using it for production crop. For ambiguity, return unknown rather than a forced crop. Prefer a padded safe crop to a tight crop that loses slide edges.
+5. Produce candidate geometry/evidence first, **shadow mode**: report how automatic geometry compares to manual/reviewed boxes before using it for production crop. For ambiguity, return unknown rather than a forced crop. A conservative padding is acceptable only inside verified presentation boundaries; neither UI inclusion nor clipping is a successful crop. For the exam MVP, prioritize suggesting rectangles per stable layout for fast human confirmation; automated classification of every transient UI state is not a prerequisite.
 
-**Gate:** all five reference states preserved; accurate rectangles in normal and chat-open layouts, visually checked content coverage; measure per-scene IoU against manual labels (initial target ≥0.90 for confidently accepted rectangular crops) and edge-content recall. If low-confidence cases abstain, report coverage/abstention separately; an all-unknown system is not a useful detector. Validate at least another distinct screen-recording layout and source geometry before adopting auto mode by default. Teams claims require actual Teams samples; the observed benchmark is Zoom.
+**Gate:** all five reference states preserved; accurate, UI-free rectangles in normal and chat-open layouts, visually checked content coverage; measure per-scene IoU against manual labels (initial target ≥0.90 for confidently accepted rectangular crops) and edge-content recall. IoU alone cannot prove there is no UI leakage. If low-confidence cases abstain, report coverage/abstention separately; an all-unknown system is not a useful detector. Validate at least another distinct screen-recording layout and source geometry before adopting auto mode by default. Teams claims require actual Teams samples; the observed benchmark is Zoom. Manual/review-assisted production may proceed before unattended mode passes.
 
 ### ROI-3 — Dynamic layout timeline and normalization-aware grouping
 
@@ -216,7 +221,7 @@ Absence detection and quality ranking are independent and should be tested indep
 - Introduce conservative positive evidence for `no_presentation`: meeting waiting/exit/gallery states corroborated by their context and the absence of shared content. A blank or image-only slide, shared live demo, document with little text, or occluded presentation is not sufficient evidence for absence. A temporal duration threshold or OCR length alone is not a deletion rule.
 - Initially keep every candidate and assign status; then allow explicitly enabled suppression from the **active slide list** only for confirmed absence. Persist local representative and timing in review metadata for suppressed candidates, keep source available, include review/override path. Unknown remains recoverable and is never silently removed; an all-no-presentation result is explicit, not reported as successfully extracted content.
 - Select a real frame from the same verified content occurrence: prefer complete/unoccluded ROI, large native presentation area, no transition/toast, then relative sharpness and stability. Sharpness alone can prefer noisy/overlay-heavy frames. Compare quality on the normalized ROI; rank only a bounded top-K (e.g. K=3), with the latest stable state/development of a build as the tie-break. If content materially changes, split rather than selecting away the earlier state. Keep truthful representative timestamp. Avoid automatic pixel-median synthesis in MVP: it can erase meaningful animations, text, pointers or generate non-existent frames.
-- Validate a clean 5-slide output as an aspiration on the Zoom sample, not a universal target or promotion gate at the expense of recall. If meeting screens remain ambiguous, include and flag them locally rather than misclassify.
+- Do not target five slides or any reduction percentage. Retain as many clean, useful presentation images as needed. If meeting screens remain ambiguous, include and flag them locally rather than misclassify; exclude unverified/UI-contaminated images from the study pack while preserving their timeline and recoverability. Fine-grained deduplication and unattended absence detection can wait until after usable notes are delivered.
 
 **Gate:** all actual slides retained with clean and legible representatives; no false suppression on labelled presentation, especially medical images and short/blank/animated content. Report any extraneous groups. User review confirms any automatic exclusion and export reviewability until the classifier has adequate validation.
 
@@ -224,9 +229,9 @@ Absence detection and quality ranking are independent and should be tested indep
 
 - Rerun local Tesseract `pol+eng`, PSM 11, four threads on normalized representatives. Compare text against manually transcribed slide anchors, correct accents and terminology, and compare image-only labels visually. Track UI leakage separately and keep the original OCR schema; optional Latin and alternative PSM remain experiments.
 - Check no changes to audio/ASR chunk checkpoint behavior; link slides to existing transcript using original recording time. Confirm timestamps on both sides of a slide/layout transition. Validate legacy and new paths, replay with manual overrides, recomputation/invalidation of stale OCR and safe failure when scratch is full or output contains foreign files.
-- Produce a local review report with timeline, ROI/quality/confidence, small previews (private), counts, ambiguous/suppressed items, wall time, cgroup/RSS and scratch peak. Review locally before exporting. A straightforward timestamped export of cropped slide images + transcript is the next MVP milestone; it must not depend on VLM synthesis or semantic dedup.
+- Produce a local review report with timeline, ROI/quality/confidence, small previews (private), counts, ambiguous/suppressed items, wall time, cgroup/RSS and scratch peak. Review locally before exporting. The Markdown study-pack milestone below is part of the immediate MVP, and must not depend on VLM synthesis or semantic dedup.
 
-**Gate:** successful manual and automatic modes on the labelled local benchmark, no missing content/unsafe crop on accepted regions, uncertainty visibly recoverable, bounded execution demonstrated, correct OCR integration and timestamps. Auto stays opt-in until diverse real recordings pass. Document residual limitations and how to override. No web UI or NAS integration required to pass this milestone.
+**Gate:** successful manual/review-assisted mode on the labelled local benchmark, no lost content or meeting UI on accepted images, uncertainty visibly recoverable, bounded execution demonstrated, correct OCR integration and timestamps. Export and batch processing must work even when automatic ROI is unavailable. Auto stays opt-in until diverse real recordings pass. Document residual limitations and how to override. No web UI or NAS integration required to pass this milestone.
 
 ## 6. Deferred extension — camera recordings
 
@@ -256,30 +261,76 @@ Official technical references for implementation (APIs are feasible; they do not
 | Scenario | Required behavior |
 |---|---|
 | Known Zoom video, 1 s, five labelled slides | 5/5 recall; all text/medical image labels intact; closing slide retained. |
-| Same content moved/scaled, chat open/closed, fullscreen/browser | Same normalized content when reliably aligned; duplicates allowed when uncertain. |
+| Same content moved/scaled, chat open/closed, fullscreen/browser | Every exported image is UI-free; clean duplicates are allowed regardless of whether alignment succeeds. |
 | Same background/template with changed bullets, short slide, build, image-only slide | Distinct meaningful states retained; no OCR-only deletion/merge. |
-| Webcam/gallery/meeting entry/exit | Geometry/absence evidence and recoverable candidate; only confirmed absence suppressed. |
+| Webcam/gallery/meeting entry/exit | Geometry/absence evidence and recoverable local candidate; never embed meeting-only or unverified screens in study notes. |
 | Shared app/document, portrait/4:3/16:9 | Content preserved; no forced aspect ratio or cut footer. |
 | Low confidence, occlusion, invalid rectangle | Explicit uncertainty/manual override; no silent stale crop. |
 | Repeated slide at non-adjacent times | Separate chronological occurrences. |
 | VFR, audio/video offset, short file, >9,999 samples, incomplete decode | Correct order/timestamps, explicit failure/uncertainty, no partial success. |
 | Long recording, scratch quota, interrupted job | Bounded working set, no ZFS spill, last valid results protected. |
 | Legacy invocation and downstream OCR/grounding | Same schema and compatible behavior, no ASR regressions. |
+| Markdown study pack | Valid relative image links, only approved UI-free crops and their OCR, timestamped transcript coverage including unresolved/slide-less intervals; movable offline directory. |
+| Multi-lecture batch | Isolated output directories, reusable validated ASR artifacts, explicit per-lecture status and retry, subject index; one failure does not invalidate completed lectures. |
 | Camera recordings | Deferred validation, separate tests. |
 
-Primary quality metric is manually labelled content-state recall and coverage, not number of JPEG files. Record false merges/missed states, extra occurrences, crop IoU and edge-content coverage, presence-classification precision/recall, unknown duration, OCR anchor accuracy/ UI leakage, timestamp errors, wall time, sample rate, peak cgroup memory and scratch bytes. Count uncertain and suppressed candidates explicitly. Do not infer word error rate, detector accuracy or production readiness from a single recording.
+Primary quality metrics are UI-free exported image rate (required 100% in the reviewed pack) and manually labelled content-state recall/coverage, not number of JPEG files. Report the proportion of expected presentation occurrences with an approved image and all unresolved intervals, so that excluding all difficult frames cannot create a misleading perfect cleanliness score. Record false merges/missed states, extra occurrences, crop IoU and edge-content coverage, presence-classification precision/recall, unknown duration, OCR anchor accuracy/ UI leakage, timestamp errors, wall time, sample rate, peak cgroup memory and scratch bytes. Count uncertain and suppressed candidates explicitly. Do not infer word error rate, detector accuracy or production readiness from a single recording.
 
-## 9. Execution order and deliverables
+## 9. Exam MVP — portable Markdown study packs
+
+This is on the critical path, not a later export feature. Implement the minimal exporter as soon as manual/reviewed crops and OCR are available, even if automatic geometry detection, layout-aware merging and absence classification remain incomplete.
+
+### Output contract
+
+Proposed local output tree (names may be adjusted to existing conventions):
+
+```text
+study/
+  index.md
+  Subjects/
+    Pathophysiology/
+      index.md
+      2026-11-17_15-37-45/
+        notes.md
+        slides/
+          slide_0001.jpg
+          slide_0002.jpg
+        manifest.json
+    Unassigned/
+      ...
+```
+
+- A lecture directory is portable. Markdown image references are ordinary relative paths, e.g. `![Slide 4](slides/slide_0004.jpg)`, not absolute LXC paths, URLs to files on a server or Obsidian-only syntax. Moving/copying the complete folder preserves references. The example subject/title are operator metadata, not an instruction to classify inputs automatically.
+- Each `notes.md` includes the source recording identifier, date/subject if known, processing/review status, chronological sections with time ranges, embedded reviewed slide images and their OCR, plus the corresponding Polish transcript excerpt. Use the existing merged ASR JSON and slide time ranges as inputs; inspect their actual schemas rather than guessing. Keep raw machine-derived text distinguishable from edited study notes; never present hallucinated reconstruction or uncertain OCR as fact. Plain Markdown is the first deliverable; an operator may subsequently use the pack to synthesize, group and polish study notes. No mandatory automated summarizer.
+- Assign transcript segments to chronological occurrence windows deterministically (e.g. midpoint ownership, preserving exact segment times and flagging boundaries). Include all remaining transcript text in timestamped sections without images (before/after presentation, unknown crop, and audio-only). Do not arbitrarily omit speech just because no slide was present or because no eligible cropped image was available. Repeated images are acceptable; avoid duplicating transcript purely because an image repeated.
+- Image export is allowlist-based: only reviewed presentation crops (and their corresponding eligible OCR) enter the pack. A local contact sheet of all representatives makes review of a dozen lectures practical. Flag any unresolved image/interval, retain local evidence, emit its timestamp as a missing-image marker. A lecture with unresolved crops is marked `review_needed`, not fully ready. No private originals, full-frame OCR, meeting UI or raw fallback images in the published pack. Crop eligibility must be independent of duplicate detection.
+- The manifest records source identity, stage outputs/settings/review state and links; validate that every referenced image exists and is eligible. Publish only validated complete outputs; a retry must not silently mix old results with new ROI/OCR. Keep processing workspace/checkpoints separate from the portable study tree.
+- Subject grouping uses an explicit input manifest or manual assignment (subject, lecture date/title and media path). Unknown subjects go to `Unassigned`; build an ordinary Markdown subject/lecture index. No automatic timetable matching, semantic topic inference or NAS integration required. Chronological order within each subject is sufficient initially.
+
+### Multi-lecture processing
+
+Provide a small CLI/manifest-driven runner or documented reliable loop for a selected input list. Run one job at a time on the LXC: existing ASR chunk driver (skip or resume if its validated result already exists), slide extraction/crop, local Tesseract OCR, review, Markdown export. A failure is isolated to one lecture; keep completed stages/checkpoints and expose a per-lecture status (`pending`, `processing`, `review_needed`, `ready`, `failed`) with actionable reasons. Do not re-transcribe a completed recording solely because an ROI is adjusted. Regenerate only affected visual/OCR/export artifacts after validation. The batch manifest is local, with no automatic upload of recordings or credentials.
+
+The short-term target is to process roughly a dozen selected Zoom lectures, not to demonstrate broad support for arbitrary screen recordings before the exam. Allow manual rectangles per lecture/layout, or reuse a verified layout profile only where it actually matches. Prefer bounded processing from ROI-1A; for short files, an explicitly checked/quota-limited existing RAM-scratch path may serve as a temporary bridge to ROI-1B and export, provided it has no persistent per-sample writes or silent disk spill and fails clearly before exhausting the cgroup. Long files require the bounded reader. Do not turn the exam deadline into an excuse to skip recovery, source verification or privacy checks.
+
+## 10. Execution order and deliverables
+
+### Critical path (next few days)
 
 | Step | Scope | Deliverable |
 |---|---|---|
-| ROI-0 | Audit + reference fixtures | Baseline report & labelled local corpus |
-| ROI-1A | Bounded frame handling | Streaming/bounded compatibility; long-run memory test |
-| ROI-1B | Model, manual timeline, crop + OCR | First useful normalized slide output |
-| ROI-2 | Automatic geometry in shadow mode | Candidate scores and reviewed ROI accuracy |
-| ROI-3 | Layout-change timeline | Conservative normalized grouping across layouts |
-| ROI-4 | Absence labels, best frame, optional suppression | Recoverable cleanup and higher-quality images |
-| ROI-5 | Integrated validation | Timestamped slide + OCR artifacts ready for the export stage |
-| Later | Camera quadrilateral, tracking | Independent extension |
+| ROI-0 | Reference fixtures, baseline, first manual geometry | Known input and review criteria |
+| ROI-1A/1B | Minimal bounded frame handling; manual crop/timed overrides; OCR | UI-free cropped images, original local evidence, timestamps |
+| MVP-E | Minimal Markdown exporter + local review | One portable, usable lecture pack with complete transcript coverage |
+| MVP-B | Selected-list batch execution and subject index | Reliable processing/retry of the target lecture set |
+| ROI-2 / essential ROI-3 | Automatic rectangle suggestions and layout-change handling | Reduce manual work; confirm uncertain layouts, use manual fallback |
 
-Next implementation task: **ROI-0 then ROI-1A/1B**, in focused commits. The first usable outcome is a verified manual crop with correct OCR, not a perfect universal automatic detector. Reuse tested audio, keep legacy slide extraction callable, preserve original representatives and seek explicit review of uncertain material. Subsequent commits may refine this specification with benchmark evidence. This review changed documentation only; none of the new ROI APIs, quality gates or resource targets are implemented/verified yet.
+Start the first real lecture end-to-end before expanding scope. After one reviewed lecture pack passes, begin processing the remaining exam recordings while improving ROI suggestions. For near-term usability, prioritize a reliable fixed/manual or review-assisted crop and a readable Markdown file over perfect automated layout recognition, exact slide deduplication, or a complex runner. The existing 1-second profile and ASR parameters remain the baseline. This is a delivery priority, not a guaranteed schedule; the number and duration of the selected lectures and review effort determine completion time.
+
+### Off the critical path
+
+Full unattended ROI-2/3 generalization, finer layout-aware merging, automatic absence classification, optimized best-frame ranking (except simple unoccluded-frame selection needed for clean output), camera quadrilateral/perspective/tracking, advanced speaker/noise processing, automatic subject scheduling, web UI and NAS integration. These can be refined after the exam pack is usable. ROI-5 integration/quality checks apply to the delivered path at each stage; there is no need to wait for every deferred feature.
+
+**Definition of done for the exam MVP:** the selected recordings can be processed or retried individually; every ready lecture has a portable UTF-8 Markdown note with valid relative image links, presentation-only reviewed images, OCR and complete timestamped transcript coverage; the subject index is navigable; missing/uncertain content is explicitly marked. Clean duplicate slides do not fail this definition. Camera-recorded video is a separate problem and is not required.
+
+Next implementation task: ROI-0 and the smallest safe ROI-1A/1B path, immediately followed by MVP-E. This is documentation only; the new crop, review, Markdown and batch functionality has not yet been implemented or verified.
