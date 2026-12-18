@@ -2,7 +2,7 @@
 
 **Status:** reviewed architecture and implementation specification; implementation pending.  
 **Target:** `feature/mvp` (reviewed against `6b603c3b2cdd1829363e69e04c72b5ff55b863e5`, 2026-12-18).  
-**Priority:** exam-preparation MVP within the next few days: process approximately a dozen recorded Zoom lectures into clean, portable Markdown study material. Screen-recorded presentations only are on the critical path. The existing bounded ASR implementation is out of scope; reuse its validated artifacts. This document supersedes the initial ROI proposal.
+**Priority:** after priority-zero ASR evidence preservation (see `docs/LECTURES2NOTES_MVP.md`), improve images for approximately a dozen recorded Zoom lectures. Collect existing ASR/OCR/slide artifacts immediately; ROI must not block data collection. Screen-recorded presentations only are on the critical path. Reuse validated ASR artifacts. The separate LLM study project, not the LXC, produces Markdown. This document supersedes the initial ROI proposal.
 
 ## 1. Objective and decisions
 
@@ -10,7 +10,7 @@ Extract the actual shared presentation from screen recordings, normalize its geo
 
 **The primary visual deliverable is a presentation-only image, with no Zoom/Teams/other meeting application interface, browser chrome, participant tiles/names, chat panels or controls. The number of slide images is not an optimization target for this MVP.** Multiple clean images of the same slide are entirely acceptable. If UI overlaps content and cannot be removed by choosing another authentic frame or a verified crop, retain the original locally and flag the occurrence for review; do not mask, hallucinate or silently clip legitimate presentation content. Shared application/document UI that is itself the subject of the lecturer's demonstration is content, unlike the recording/meeting UI.
 
-The primary user-facing deliverable is a standard UTF-8 Markdown note per lecture, with relative references/embeds to clean cropped slide images, timestamped OCR and corresponding transcript excerpts. A simple subject-level Markdown index groups lectures using operator-supplied metadata. This must work offline without a web UI, a local language model, a database or proprietary Markdown extensions. The immediate aim is gathering reliable study material for an exam, not perfect automated lecture summarization.
+The immediate processing deliverable is the existing JSON/TXT transcript, ASR alternatives, slide timestamps, representative images and OCR JSON. These are inputs to a separate private study repository, where an LLM creates standard UTF-8 Markdown notes and subject-level summaries. The LXC does not need to generate Markdown, perform semantic summarization or change its established output schemas.
 
 The architecture is feasible on the current CPU-only Debian 13 / Python 3.12 LXC. Manual rectangular cropping, bounded sampling and the existing hash comparator are straightforward. Automatic geometry detection is a heuristic problem: a rectangle or a moving area alone is not proof of a presentation. Layout classification and reliable absence detection need more recordings and measured evidence. We will not promise a universal automatic crop or introduce a neural model to complete this milestone.
 
@@ -81,7 +81,7 @@ Video (original, retained)
           -> adjacent occurrence + best representative
           -> cropped JPEG + original representative (local audit)
           -> existing timestamps + ROI metadata -> Tesseract
-          -> Markdown + relative links to reviewed cropped images
+          -> reviewed JSON/TXT + cropped images for separate LLM study project
 
 Audio -> existing chunked ASR -> transcript in the same recording timebase
 ```
@@ -160,7 +160,7 @@ Exact option names may be adjusted with tests before implementation; this spec d
 - Keep legacy keys `slide, filename, first_ts, timestamp, time_str, group_size`. Maintain `first_ts` and `timestamp` as the first and last **observed** sample of the occurrence, for existing OCR consumers. Add `representative_ts` explicitly when choosing an earlier/better frame. The filename corresponds to the actual selected sample; the occurrence end must never move backwards just because an earlier image looks sharper. Add explicit `end_exclusive` (next state boundary or duration) and ROI/quality/review references as additive metadata. Update downstream consumers deliberately if/when they adopt the new end field. Test that OCR/grounding still use occurrence times, not representative time.
 - Use the common original recording timeline, not independent zero-based audio/video clocks if the streams have offsets. Preserve the old sample grid on normal inputs; test actual frame timestamps, VFR, initial offsets, short clips, missing frames and EOF. Do not claim sub-second precision from 1-second sampling. Keep the representative time and the true sampled presentation interval distinct.
 - Unknown geometry: retain a local full-frame candidate (or explicit still-available original) and flag it for human review; no automatic deletion and no using uncertain prior geometry. Do not treat unknown as `no_presentation`.
-- Cropped output helps minimize unwanted personal information but is not a privacy guarantee: chat/toasts can overlap content. Originals, uncertain frames and unreviewed full-frame OCR are private local artifacts. The Markdown export must use only reviewed/eligible cropped artifacts and eligible OCR, not the entire output tree. No meeting UI, source media, meeting URLs/credentials, participant lists or unreviewed fallback material are automatically packaged. Keep originals accessible locally for correction. Review exported images using a local contact sheet (all representatives, with timestamps and the crop/overlay decision), not only the first frame of a layout. Prefer another unoccluded real sample in the same occurrence if available. An unresolved crop is fail-closed for image export: emit an explicit timestamped missing-image/review marker and keep associated transcript text; never quietly embed the full-frame fallback.
+- Cropped output helps minimize unwanted personal information but is not a privacy guarantee: chat/toasts can overlap content. Originals, uncertain frames and unreviewed full-frame OCR are private local artifacts. The study repository must receive only reviewed/eligible artifacts and OCR, not the entire output tree. Before ROI is ready, existing full-frame candidates may be collected locally for manual cropping/review. No meeting UI, source media, meeting URLs/credentials, participant lists or unreviewed fallback material are automatically packaged. Keep originals accessible locally for correction. Review exported images using a local contact sheet (all representatives, with timestamps and the crop/overlay decision), not only the first frame of a layout. Prefer another unoccluded real sample in the same occurrence if available. An unresolved crop is fail-closed for image export: emit an explicit timestamped missing-image/review marker and keep associated transcript text; never quietly embed the full-frame fallback.
 - Record provenance and counts (sampled, grouped, selected, uncertain, suppressed, failed). Stage results in a private work area, validate all referenced files and JSON, then publish a complete result with an atomic manifest/commit marker and protected prior output. A failed stage must not make stale OCR appear current. Refuse collisions with user-supplied files and prevent simultaneous writes to the same output directory. New mode must not quietly accept a truncated stream as complete.
 
 ## 5. Implementation stages and acceptance gates
@@ -229,9 +229,9 @@ Absence detection and quality ranking are independent and should be tested indep
 
 - Rerun local Tesseract `pol+eng`, PSM 11, four threads on normalized representatives. Compare text against manually transcribed slide anchors, correct accents and terminology, and compare image-only labels visually. Track UI leakage separately and keep the original OCR schema; optional Latin and alternative PSM remain experiments.
 - Check no changes to audio/ASR chunk checkpoint behavior; link slides to existing transcript using original recording time. Confirm timestamps on both sides of a slide/layout transition. Validate legacy and new paths, replay with manual overrides, recomputation/invalidation of stale OCR and safe failure when scratch is full or output contains foreign files.
-- Produce a local review report with timeline, ROI/quality/confidence, small previews (private), counts, ambiguous/suppressed items, wall time, cgroup/RSS and scratch peak. Review locally before exporting. The Markdown study-pack milestone below is part of the immediate MVP, and must not depend on VLM synthesis or semantic dedup.
+- Produce a local review report with timeline, ROI/quality/confidence, small previews (private), counts, ambiguous/suppressed items, wall time, cgroup/RSS and scratch peak. Review locally before exporting. The existing JSON/TXT and slide artifacts can be collected even before ROI is ready. Markdown authoring is the responsibility of the separate LLM study project.
 
-**Gate:** successful manual/review-assisted mode on the labelled local benchmark, no lost content or meeting UI on accepted images, uncertainty visibly recoverable, bounded execution demonstrated, correct OCR integration and timestamps. Export and batch processing must work even when automatic ROI is unavailable. Auto stays opt-in until diverse real recordings pass. Document residual limitations and how to override. No web UI or NAS integration required to pass this milestone.
+**Gate:** successful manual/review-assisted mode on the labelled local benchmark, no lost content or meeting UI on accepted images, uncertainty visibly recoverable, bounded execution demonstrated, correct OCR integration and timestamps. Local collection must work even when automatic ROI is unavailable. Auto stays opt-in until diverse real recordings pass. Document residual limitations and how to override. No web UI or NAS integration required to pass this milestone.
 
 ## 6. Deferred extension — camera recordings
 
@@ -270,67 +270,56 @@ Official technical references for implementation (APIs are feasible; they do not
 | VFR, audio/video offset, short file, >9,999 samples, incomplete decode | Correct order/timestamps, explicit failure/uncertainty, no partial success. |
 | Long recording, scratch quota, interrupted job | Bounded working set, no ZFS spill, last valid results protected. |
 | Legacy invocation and downstream OCR/grounding | Same schema and compatible behavior, no ASR regressions. |
-| Markdown study pack | Valid relative image links, only approved UI-free crops and their OCR, timestamped transcript coverage including unresolved/slide-less intervals; movable offline directory. |
-| Multi-lecture batch | Isolated output directories, reusable validated ASR artifacts, explicit per-lecture status and retry, subject index; one failure does not invalidate completed lectures. |
+| Source data package | Existing timestamped JSON/TXT, reviewable ASR alternatives, slide timing and OCR, approved UI-free images for the external study project; unresolved material stays local. |
+| Multi-lecture batch | Isolated output directories, reusable validated ASR artifacts, explicit per-lecture status and retry; one failure does not invalidate completed lectures. |
 | Camera recordings | Deferred validation, separate tests. |
 
 Primary quality metrics are UI-free exported image rate (required 100% in the reviewed pack) and manually labelled content-state recall/coverage, not number of JPEG files. Report the proportion of expected presentation occurrences with an approved image and all unresolved intervals, so that excluding all difficult frames cannot create a misleading perfect cleanliness score. Record false merges/missed states, extra occurrences, crop IoU and edge-content coverage, presence-classification precision/recall, unknown duration, OCR anchor accuracy/ UI leakage, timestamp errors, wall time, sample rate, peak cgroup memory and scratch bytes. Count uncertain and suppressed candidates explicitly. Do not infer word error rate, detector accuracy or production readiness from a single recording.
 
-## 9. Exam MVP — portable Markdown study packs
+## 9. Exam MVP — collect source artifacts now
 
-This is on the critical path, not a later export feature. Implement the minimal exporter as soon as manual/reviewed crops and OCR are available, even if automatic geometry detection, layout-aware merging and absence classification remain incomplete.
+Do not implement an intermediate Markdown exporter on the LXC. Existing
+artifacts are sufficient for timestamp-based grounding by the separate LLM.
+For each recording retain locally:
 
-### Output contract
+- `transcript.json`, `transcript.txt`
+- `asr_audit/` for completed chunked jobs, alongside local original checkpoints
+- `slides/timestamps.json` and representative JPEGs
+- `slides_raw.json`
 
-Proposed local output tree (names may be adjusted to existing conventions):
+Source artifact collection begins before ROI automation. Full-frame
+representatives and raw full-screen OCR remain local until reviewed;
+manually crop/replace images (preserving filenames and timestamps) and
+rerun OCR as necessary. Do not upload unreviewed meeting UI, names,
+credentials, source audio/video, or temporary artifacts. The operator
+chooses material suitable for a separate private study repository.
 
-```text
-study/
-  index.md
-  Subjects/
-    Pathophysiology/
-      index.md
-      2026-11-17_15-37-45/
-        notes.md
-        slides/
-          slide_0001.jpg
-          slide_0002.jpg
-        manifest.json
-    Unassigned/
-      ...
-```
+The study project uses the existing JSON and TXT timestamps to align
+transcript excerpts with slide occurrences. It creates individual
+lecture Markdown notes with relative image references, subject indexes,
+cumulative compendia, exam revision sheets, lecturer hints with timestamps
+and predicted questions. Distinguish explicit lecturer exam hints from
+AI-generated predictions. Subject assignment is manual initially.
+Keep processed source artifacts separate from LLM-authored notes so
+regenerating a crop or OCR cannot overwrite the notes.
 
-- A lecture directory is portable. Markdown image references are ordinary relative paths, e.g. `![Slide 4](slides/slide_0004.jpg)`, not absolute LXC paths, URLs to files on a server or Obsidian-only syntax. Moving/copying the complete folder preserves references. The example subject/title are operator metadata, not an instruction to classify inputs automatically.
-- Each `notes.md` includes the source recording identifier, date/subject if known, processing/review status, chronological sections with time ranges, embedded reviewed slide images and their OCR, plus the corresponding Polish transcript excerpt. Use the existing merged ASR JSON and slide time ranges as inputs; inspect their actual schemas rather than guessing. Keep raw machine-derived text distinguishable from edited study notes; never present hallucinated reconstruction or uncertain OCR as fact. Plain Markdown is the first deliverable; an operator may subsequently use the pack to synthesize, group and polish study notes. No mandatory automated summarizer.
-- Assign transcript segments to chronological occurrence windows deterministically (e.g. midpoint ownership, preserving exact segment times and flagging boundaries). Include all remaining transcript text in timestamped sections without images (before/after presentation, unknown crop, and audio-only). Do not arbitrarily omit speech just because no slide was present or because no eligible cropped image was available. Repeated images are acceptable; avoid duplicating transcript purely because an image repeated.
-- Image export is allowlist-based: only reviewed presentation crops (and their corresponding eligible OCR) enter the pack. A local contact sheet of all representatives makes review of a dozen lectures practical. Flag any unresolved image/interval, retain local evidence, emit its timestamp as a missing-image marker. A lecture with unresolved crops is marked `review_needed`, not fully ready. No private originals, full-frame OCR, meeting UI or raw fallback images in the published pack. Crop eligibility must be independent of duplicate detection.
-- The manifest records source identity, stage outputs/settings/review state and links; validate that every referenced image exists and is eligible. Publish only validated complete outputs; a retry must not silently mix old results with new ROI/OCR. Keep processing workspace/checkpoints separate from the portable study tree.
-- Subject grouping uses an explicit input manifest or manual assignment (subject, lecture date/title and media path). Unknown subjects go to `Unassigned`; build an ordinary Markdown subject/lecture index. No automatic timetable matching, semantic topic inference or NAS integration required. Chronological order within each subject is sufficient initially.
+## 10. Execution order
 
-### Multi-lecture processing
-
-Provide a small CLI/manifest-driven runner or documented reliable loop for a selected input list. Run one job at a time on the LXC: existing ASR chunk driver (skip or resume if its validated result already exists), slide extraction/crop, local Tesseract OCR, review, Markdown export. A failure is isolated to one lecture; keep completed stages/checkpoints and expose a per-lecture status (`pending`, `processing`, `review_needed`, `ready`, `failed`) with actionable reasons. Do not re-transcribe a completed recording solely because an ROI is adjusted. Regenerate only affected visual/OCR/export artifacts after validation. The batch manifest is local, with no automatic upload of recordings or credentials.
-
-The short-term target is to process roughly a dozen selected Zoom lectures, not to demonstrate broad support for arbitrary screen recordings before the exam. Allow manual rectangles per lecture/layout, or reuse a verified layout profile only where it actually matches. Prefer bounded processing from ROI-1A; for short files, an explicitly checked/quota-limited existing RAM-scratch path may serve as a temporary bridge to ROI-1B and export, provided it has no persistent per-sample writes or silent disk spill and fails clearly before exhausting the cgroup. Long files require the bounded reader. Do not turn the exam deadline into an excuse to skip recovery, source verification or privacy checks.
-
-## 10. Execution order and deliverables
-
-### Critical path (next few days)
-
-| Step | Scope | Deliverable |
+| Priority | Task | Deliverable |
 |---|---|---|
-| ROI-0 | Reference fixtures, baseline, first manual geometry | Known input and review criteria |
-| ROI-1A/1B | Minimal bounded frame handling; manual crop/timed overrides; OCR | UI-free cropped images, original local evidence, timestamps |
-| MVP-E | Minimal Markdown exporter + local review | One portable, usable lecture pack with complete transcript coverage |
-| MVP-B | Selected-list batch execution and subject index | Reliable processing/retry of the target lecture set |
-| ROI-2 / essential ROI-3 | Automatic rectangle suggestions and layout-change handling | Reduce manual work; confirm uncertain layouts, use manual fallback |
+| 0 | Preserve pre-repair ASR and overlap alternatives | Retrospective audit files from completed chunk jobs; see local MVP doc |
+| Immediate | Collect existing JSON/TXT, OCR and slide data | Local reviewable lecture source packages |
+| Next | ROI-0 and smallest safe ROI-1A/1B path | Bounded extraction, manual/reviewable UI-free crops |
+| Then | ROI-2 / essential ROI-3 | Automatic rectangle suggestions and layout changes |
+| Later | Remaining ROI-4/5 refinements | Reliable cleanup and integrated validation |
 
-Start the first real lecture end-to-end before expanding scope. After one reviewed lecture pack passes, begin processing the remaining exam recordings while improving ROI suggestions. For near-term usability, prioritize a reliable fixed/manual or review-assisted crop and a readable Markdown file over perfect automated layout recognition, exact slide deduplication, or a complex runner. The existing 1-second profile and ASR parameters remain the baseline. This is a delivery priority, not a guaranteed schedule; the number and duration of the selected lectures and review effort determine completion time.
+Process recordings independently; do not re-transcribe them when ROI
+changes. Camera-recorded video, diarization, automatic subject scheduling,
+web UI and NAS integration are separate projects. Automatic deduplication
+of all layout variants is not required for exam prep. Clean duplicate
+slides are acceptable. The primary visual goal remains UI-free images
+with complete presentation content.
 
-### Off the critical path
-
-Full unattended ROI-2/3 generalization, finer layout-aware merging, automatic absence classification, optimized best-frame ranking (except simple unoccluded-frame selection needed for clean output), camera quadrilateral/perspective/tracking, advanced speaker/noise processing, automatic subject scheduling, web UI and NAS integration. These can be refined after the exam pack is usable. ROI-5 integration/quality checks apply to the delivered path at each stage; there is no need to wait for every deferred feature.
-
-**Definition of done for the exam MVP:** the selected recordings can be processed or retried individually; every ready lecture has a portable UTF-8 Markdown note with valid relative image links, presentation-only reviewed images, OCR and complete timestamped transcript coverage; the subject index is navigable; missing/uncertain content is explicitly marked. Clean duplicate slides do not fail this definition. Camera-recorded video is a separate problem and is not required.
-
-Next implementation task: ROI-0 and the smallest safe ROI-1A/1B path, immediately followed by MVP-E. This is documentation only; the new crop, review, Markdown and batch functionality has not yet been implemented or verified.
+The priority-zero utility is independent of ASR decoding. The ROI APIs,
+automated review and resource targets in this plan remain unimplemented
+until their respective gates pass.
