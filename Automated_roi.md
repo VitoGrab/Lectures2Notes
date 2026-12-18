@@ -168,12 +168,27 @@ frames, 1920×1080; tested on 2026-12-18):
   approximately `[299,279,1621,1023]`, final crop
   `[464,301,1456,1019]`. The same crop is recovered after JPEG quality-85
   recompression; fresh crop OCR succeeds and source hashes remain unchanged.
-- All eleven earlier benchmark frame proposals and boxes are unchanged.
-  The remaining 64 frames of the new lecture were not provided; whole-lecture
-  crop coverage has not been measured. No real lecture screenshots or personal
+- All eleven earlier local benchmark frame proposals and boxes are unchanged.
+  No real lecture screenshots or personal
   meeting details are committed as fixtures. Synthetic fixtures cover
   geometry, compression, dark-share abstention, editing-area preservation,
   mixed layouts, review independence and label validation.
+
+Full representative-frame validation on the production LXC (operator-reported,
+2026-12-18; commit `0628994`, `pol+eng`, PSM 11):
+
+| Recording | Representatives | Crop proposals | Unknown | Evidence |
+|---|---:|---:|---:|---|
+| Dermatology, 2025-10-07 (green border) | 70 | 52 | 18 | All 47 manually marked `keep` frames and all 5 `duplicate` frames received proposals; all 18 `discard` frames were unknown. The two editor views were retained. |
+| Pathophysiology MVP smoke test (no border) | 11 | 6 | 5 | Same frame-level classification as the previous benchmark; 7.55 s wall time, 79,436 KiB process peak RSS, exit 0. |
+
+The operator confirmed the first result was satisfactory. These logs establish
+proposal coverage against the earlier manual review and regression of the
+unbordered layout. They do not quantify pixel-level crop accuracy, verify
+every output visually, or demonstrate general Zoom/Teams detection. The ROI
+stage still makes no keep/discard decision: unknown originals remain locally
+available. Both profiles are ready for review-assisted Zoom collection;
+unattended acceptance and timeline-aware extraction remain separate work.
 
 Keep the report locally with original evidence; manually approve images and
 OCR before study-repository import. No automatic import or Markdown here.
@@ -421,7 +436,7 @@ regenerating a crop or OCR cannot overwrite the notes.
 |---|---|---|
 | 0 | Preserve pre-repair ASR and overlap alternatives | Retrospective audit files from completed chunk jobs; see local MVP doc |
 | Immediate | Collect existing JSON/TXT, OCR and slide data | Local reviewable lecture source packages |
-| Implemented pilot | ROI-Z0 (see section 2A) | Zoom banner-driven representative crop proposals and fresh OCR |
+| Validated pilot | ROI-Z0 (see section 2A) | Zoom banner-driven crop proposals and fresh OCR, tested on both LXC layouts |
 | Next | ROI-0 and smallest safe ROI-1A/1B path | Bounded extraction, manual/reviewable UI-free crops |
 | Then | ROI-2 / essential ROI-3 | Automatic rectangle suggestions and layout changes |
 | Later | Remaining ROI-4/5 refinements | Reliable cleanup and integrated validation |

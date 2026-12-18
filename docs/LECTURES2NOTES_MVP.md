@@ -261,7 +261,10 @@ exam hints and predicted questions. The LXC does not generate Markdown.
 ## Follow-up milestones
 
 1. Validate the retrospective ASR audit and structural review flags on a real completed chunked job (priority 0); collect existing source artifacts.
-2. Validate the ROI-Z0 Zoom crop proposals on LXC recordings; then improve bounded extraction and timeline-aware ROI (see Automated_roi.md).
+2. ROI-Z0 passed the initial production LXC checks on bordered (52/70 proposals,
+   matching the prior manual review) and unbordered (6/11 proposals) Zoom
+   recordings. Use review-assisted collection now; improve bounded extraction
+   and timeline-aware ROI later (see Automated_roi.md, section 2A).
 3. Prepare reviewed JSON/TXT and slide inputs for the separate study repository; defer automatic OOM subdivision and further ASR changes until needed.
 4. Web UI for job submission and downloads; optional SMB import/export to NAS.
 5. Optional course classification using recording timestamps and a timetable; explicit handling of ambiguous matches.
