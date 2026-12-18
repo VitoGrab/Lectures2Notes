@@ -37,13 +37,16 @@ proposed image. Inspect `roi_report.json` and the images before export.
 Both the original dark-letterbox profile and a green-bordered share-window
 profile are supported. The latter requires a locally confirmed share label,
 removes the green perimeter, and optionally trims supported symmetric black
-side bars. Dark loading screens and suspected editing ribbons remain unknown.
+side bars. Dark loading screens remain unknown. A suspected editing ribbon
+retains the complete shared application area, including editing controls,
+instead of discarding it or trying to crop its internal slide. Both profiles
+are chosen per representative frame, not per recording.
 Some shared-program UI or dark margins can remain; review is still mandatory.
 A banner overlapping the slide may require trimming and manual recovery of
 obscured content; every crop is marked non-export-eligible pending review.
 This is representative-frame analysis, not a complete layout timeline.
 A zero-candidate report does not stop audio collection. For a fresh analysis,
-select another directory with `--roi-dir slide_roi_v2`. This is an isolated
+select another directory with `--roi-dir slide_roi_v3`. This is an isolated
 review result, not an automatic replacement for the runner's default
 `slide_roi` directory. For audio-only
 recordings skip the three visual steps. See Automated_roi.md, section 2A.
@@ -200,7 +203,9 @@ to the existing consumer layout:
         review.tsv
         frame_*.jpg
 
-The review table has columns `filename`, `status`, `comment`. Every
+The review table is generated after the ROI and fresh crop OCR stages; the
+ROI itself neither reads nor writes this table. It has columns
+`filename`, `status`, `comment`. Every
 new row starts as `pending`; the operator may use `accepted`, `rejected`,
 or their own review statuses such as `keep`, `discard` and `duplicate`.
 The comment is optional (a missing final TSV field is treated as an empty

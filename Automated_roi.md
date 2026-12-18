@@ -92,8 +92,12 @@ For audio-only jobs, skip all visual steps.
   It estimates the interior of the shared area, removes the green fringe,
   and trims symmetric dark side margins only where long contrast edges support
   the narrower slide boundary. It does not impose a fixed slide aspect ratio.
-  Nearly empty dark loading screens and possible Office editing ribbons
-  abstain; the latter heuristic is not general application recognition.
+  Nearly empty dark loading screens abstain. A suspected Office editing
+  ribbon instead retains the complete shared application area (minus Zoom
+  border and overlay), because lectures can be delivered in editing mode.
+  No inner slide crop or content rejection is attempted in this case.
+  Both geometry profiles are selected independently for each frame; sharing
+  layout can change within one recording.
   Unsupported layouts, ambiguous edges or unconfirmed labels yield `unknown`,
   not proven absence. A shared area may contain additional program controls;
   it is not automatically certified as a clean slide.
@@ -114,13 +118,17 @@ For audio-only jobs, skip all visual steps.
   OCR and timestamp rows have `review_required=true` and
   `export_eligible=false`. Unknown frames remain available in the original
   `slides/`; no full-frame fallback is copied into the proposal directory.
+  ROI does not read or write `review.tsv`. The collection runner generates
+  the review queue from the proposed images after ROI and crop OCR complete.
+  Keep/discard/duplicate decisions belong to the operator, not ROI.
 - Only proposed final JPEGs and JSON are staged on persistent storage for
   atomic directory publication. Processing is sequential, one representative
   image at a time; the label OCR uses an in-memory PNG pipe. No intermediate
   frame set, audio scratch, model or external service is needed. A failed
   crop OCR or mismatched/changing inputs aborts publication. A zero-candidate
   result is explicitly reported and is not an ASR failure. Existing
-  destinations are preserved; use `--roi-dir slide_roi_v2` to rerun.
+  destinations are preserved; use `--roi-dir slide_roi_v3` (or any fresh
+  output directory name) to rerun.
   This alternative directory is for isolated review; the collection runner
   still uses the default `slide_roi` directory.
   After SIGKILL, a stale hidden staging directory or lock may remain; review
@@ -141,7 +149,8 @@ both have a 25-pixel top trim. Contact-sheet review found no meeting chrome
 in these six candidates; this does not establish a general clean-crop
 guarantee. Original source checksums verified. The test environment has only
 Tesseract English, which recognized the Polish banner on these six examples;
-validate `pol+eng` on the LXC. The original seven regression tests and six additional green-frame tests pass:
+validate `pol+eng` on the LXC. Sixteen regression tests pass, including
+mixed-layout, editor-preservation and review-independence tests:
 
 ```bash
 .venv/bin/python -m unittest discover -s tests -p test_l2n_zoom_roi.py -v
@@ -152,8 +161,9 @@ frames, 1920×1080; tested on 2026-12-18):
 - Waiting-room frames 0497 and 0502: unknown, no share label.
 - Frame 0505: a green-bordered but empty/dark shared area; now unknown instead
   of a false-positive presentation.
-- Frames 0519 and 0524: possible editor ribbon; unknown. Both were manually
-  marked duplicates in the original full-frame review.
+- Frames 0519 and 0524: editing-layout share area retained, with a successful
+  fresh OCR on each JPEG quality-85 source. Review decisions remain independent
+  of these proposals.
 - Frame 0708: green-bordered, pillarboxed 4:3 presentation; shared frame
   approximately `[299,279,1621,1023]`, final crop
   `[464,301,1456,1019]`. The same crop is recovered after JPEG quality-85
@@ -162,7 +172,8 @@ frames, 1920×1080; tested on 2026-12-18):
   The remaining 64 frames of the new lecture were not provided; whole-lecture
   crop coverage has not been measured. No real lecture screenshots or personal
   meeting details are committed as fixtures. Synthetic fixtures cover
-  geometry, compression, dark/editor abstention and label validation.
+  geometry, compression, dark-share abstention, editing-area preservation,
+  mixed layouts, review independence and label validation.
 
 Keep the report locally with original evidence; manually approve images and
 OCR before study-repository import. No automatic import or Markdown here.

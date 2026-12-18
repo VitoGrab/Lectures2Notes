@@ -184,7 +184,7 @@ def run(root: Path, roi_dir: str = "slide_roi", languages: str = "pol+eng",
             write_json(stage / "slides" / "timestamps.json", cropped_timeline)
             write_json(stage / "slides_raw.json", cropped_ocr)
             report = {
-                "schema": 1, "profile": "zoom_browser_share_v2",
+                "schema": 1, "profile": "zoom_browser_share_v3",
                 "state": "review_required" if n_crops else "no_crop_candidates",
                 "complete": True, "coordinate_convention": "half-open LTRB pixels",
                 "representative_frames_only": True, "auto_export": False,

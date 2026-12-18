@@ -59,6 +59,21 @@ class GeometryTests(unittest.TestCase):
         self.assertEqual(p.status, "unknown")
         self.assertIsNone(p.crop_box)
 
+    def test_unbordered_editor_is_retained(self):
+        im = presentation(banner=False)
+        d = ImageDraw.Draw(im)
+        d.rectangle((200,160,749,200), fill="#ac3828")
+        d.rectangle((200,201,749,240), fill="#e1e1e1")
+        d.rectangle((200,241,749,544), fill="#d0d0d0")
+        d.rectangle((400,250,700,510), fill="#ffffff")
+        d.rectangle((400,158,549,171), fill="#20ce50")
+        d.rectangle((550,158,605,171), fill="#505050")
+        p = propose(im, "", lambda *_: "Oglądasz ekran Test")
+        self.assertEqual(p.status, "presentation")
+        self.assertEqual(p.crop_box, (200,174,750,545))
+        self.assertIsNone(p.shared_area_box)
+        self.assertTrue(p.review_required)
+
 
 
 def bordered_share(shift=0, kind="letterbox", banner=True):
@@ -118,13 +133,18 @@ class BorderedGeometryTests(unittest.TestCase):
         for actual, expected in zip(p.crop_box, (360,252,1140,832)):
             self.assertLessEqual(abs(actual-expected), 6)
 
-    def test_blank_and_editing_layout_abstain(self):
-        for kind, reason in (("blank","bordered_dark_or_empty_share"),
-                             ("editor","bordered_possible_editor_ribbon")):
-            with self.subTest(kind=kind):
-                p = self.propose(bordered_share(kind=kind))
-                self.assertEqual((p.status,p.reason,p.crop_box), ("unknown",reason,None))
-                self.assertIsNotNone(p.shared_area_box)
+    def test_blank_share_abstains(self):
+        p = self.propose(bordered_share(kind="blank"))
+        self.assertEqual((p.status,p.reason,p.crop_box),
+                         ("unknown","bordered_dark_or_empty_share",None))
+        self.assertIsNotNone(p.shared_area_box)
+
+    def test_editor_shared_area_is_retained_for_review(self):
+        p = self.propose(bordered_share(kind="editor"))
+        self.assertEqual(p.status, "presentation")
+        self.assertEqual(p.reason, "zoom_border_editor_shared_area_top_trimmed")
+        self.assertEqual(p.crop_box, (145,168,856,555))
+        self.assertTrue(p.review_required)
 
     def test_wide_and_dark_slide_preserve_uncertain_margins(self):
         for kind in ("wide","dark"):
@@ -218,6 +238,26 @@ class StageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "mismatch"):
             stage.run(self.root)
         self.assertFalse((self.root / "slide_roi").exists())
+
+    def test_mixed_layouts_and_review_independence(self):
+        # A single recording may switch layouts. The decision must be local
+        # to each frame, independent of manual decisions made later.
+        bordered_share(kind="editor").save(
+            self.root / "slides/frame_0002.jpg", quality=100, subsampling=0)
+        first = stage.run(self.root)
+        self.assertEqual((first["n_crops"], first["n_unknown"]), (2, 0))
+        self.assertEqual(first["frames"][0]["reason"],
+                         "zoom_banner_and_supported_edges_top_strip_trimmed")
+        self.assertEqual(first["frames"][1]["reason"],
+                         "zoom_border_editor_shared_area_top_trimmed")
+        self.assertFalse((self.root / "slide_roi/slides/review.tsv").exists())
+        review = self.root / "slides/review.tsv"
+        manual = b"filename\tstatus\tcomment\nframe_0001.jpg\tdiscard\nframe_0002.jpg\tduplicate\n"
+        review.write_bytes(manual)
+        second = stage.run(self.root, roi_dir="another_roi")
+        self.assertEqual(first, second)
+        self.assertEqual(review.read_bytes(), manual)
+        self.assertFalse((self.root / "another_roi/slides/review.tsv").exists())
 
     def test_no_candidates_is_explicit(self):
         with patch.object(stage, "read_banner", lambda *_: "not the share label"):

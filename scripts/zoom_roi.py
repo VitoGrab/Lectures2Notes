@@ -204,9 +204,10 @@ def bordered_geometry(image: Image.Image, banner: Box, frame: ShareFrame) -> Pro
     if np.mean(interior >= 45) < .012:
         return unknown('bordered_dark_or_empty_share')
 
-    # A conspicuous red Office ribbon followed by gray controls is a
-    # conservative unsupported editing-layout cue, not a proof of PowerPoint.
-    # Do not publish the whole ribbon/thumbnail pane as a presentation.
+    # A conspicuous red Office ribbon followed by gray controls suggests an
+    # editing layout. People also teach in this mode, so preserve the entire
+    # shared application (including its controls) rather than trying to infer
+    # inner slide edges or making a content/review decision here.
     a = np.asarray(image.crop((left,top,right,bottom)).convert('RGB'),dtype=np.int16)
     red,green,blue = a.transpose(2,0,1)
     ribbon = (red >= 110) & (red-green >= 40) & (red-blue >= 40)
@@ -215,7 +216,9 @@ def bordered_geometry(image: Image.Image, banner: Box, frame: ShareFrame) -> Pro
     toolbar = a[round(.09*nh):round(.21*nh)]
     neutral = (toolbar.max(axis=2)-toolbar.min(axis=2) <= 18) & (toolbar.mean(axis=2) >= 120)
     if np.mean(ribbon_rows >= .60) >= .30 and neutral.mean() >= .65:
-        return unknown('bordered_possible_editor_ribbon')
+        return Proposal('presentation', 'zoom_border_editor_shared_area_top_trimmed',
+                        banner, (left,t,right,b), (left,top,right,bottom),
+                        shared_area_box=frame.outer)
 
     # Optional symmetric black side bars. Require near-edge dark columns
     # and direct long contrast at each inner edge. If this is not supported
