@@ -13,6 +13,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 import crop_zoom_slides as stage
+from lecture_export import finalize_layout, recrop_directory, verify_unified
 from zoom_roi import banner_phrase, green_banners, green_share_frames, propose
 
 
@@ -221,6 +222,43 @@ class StageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "already exists"):
             stage.run(self.root)
         self.assertEqual(snapshot(self.root), after)
+
+    def test_recrop_from_originals_without_media(self):
+        stage.run(self.root)
+        finalize_layout(self.root)
+        (self.root / "transcript.txt").write_text("unchanged ASR")
+        (self.root / "slides/review.tsv").write_text(
+            "filename\tstatus\tcomment\nframe_0001.jpg\tkeep\tchecked\nframe_0002.jpg\tdiscard\tROI: no crop\n")
+        before = snapshot(self.root)
+        def run_stage(cmd, **kwargs):
+            work = Path(cmd[2])
+            if Path(cmd[1]).name == "quick_ocr.py":
+                timeline = json.loads((work / "slides/timestamps.json").read_text())
+                self.assertEqual(len(timeline), 2)
+                for row in timeline:
+                    name = row["filename"]
+                    self.assertEqual((work / "slides" / name).read_bytes(),
+                        (self.root / "slides" / name.replace(".jpg", "-uncrop.jpg")).read_bytes())
+                stage.write_json(work / "slides_raw.json", [
+                    {"slide_id": r["slide"], "filename": r["filename"],
+                     "timestamp_start": r["first_ts"], "timestamp_end": r["timestamp"],
+                     "ocr": {"parse_valid": True, "quick_text": "private text regenerated"}}
+                    for r in timeline])
+            else:
+                self.assertEqual(Path(cmd[1]).name, "crop_zoom_slides.py")
+                stage.run(work)
+        # Run the real crop and finalization against synthetic JPEGs. Stub
+        # only the subprocess boundary / full frame OCR text.
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "new"
+            with patch("lecture_export.subprocess.run", side_effect=run_stage):
+                recrop_directory(self.root, dest, "pol+eng", 11, 4)
+            self.assertEqual(verify_unified(dest)[1], ["frame_0001.jpg"])
+            self.assertEqual((dest / "transcript.txt").read_text(), "unchanged ASR")
+            self.assertIn("frame_0001.jpg\tkeep\tchecked", (dest / "slides/review.tsv").read_text())
+            self.assertNotIn("private text regenerated", (dest / "slides_raw.json").read_text())
+            self.assertFalse((dest / "slide_roi").exists())
+            self.assertEqual(before, snapshot(self.root))
 
     def test_failure_does_not_publish(self):
         before = snapshot(self.root)

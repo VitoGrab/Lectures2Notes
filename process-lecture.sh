@@ -143,7 +143,9 @@ download_media() {
 run_roi() {
     # The crop stage publishes atomically. A crash after publication but before
     # the shell marker is recoverable only when every required hash matches.
-    if [[ ! -e "$OUT/slide_roi" && ! -L "$OUT/slide_roi" ]]; then
+    if [[ -d "$OUT/.roi-finalize" ]]; then
+        "$PYTHON" scripts/lecture_export.py finalize "$OUT"
+    elif [[ ! -e "$OUT/roi_report.json" && ! -e "$OUT/slide_roi" && ! -L "$OUT/slide_roi" ]]; then
         "$PYTHON" scripts/crop_zoom_slides.py "$OUT" \
             --languages "$OCR_LANGUAGES" --psm "$OCR_PSM" --ocr-threads "$OCR_THREADS"
     fi
@@ -202,8 +204,12 @@ if [[ ! -f "$STATUS/export.done" ]]; then
         if [[ "$ROI_MODE" == zoom ]]; then
             run_stage roi run_roi
         fi
-        # Distinct marker from the old full-frame slide_review stage.
-        run_stage prepare_review "$PYTHON" scripts/lecture_export.py review "$OUT" --roi-mode "$ROI_MODE"
+        if [[ "$ROI_MODE" == zoom ]]; then
+            # Finalize the actual local output, not merely the NAS archive.
+            run_stage finalize_layout "$PYTHON" scripts/lecture_export.py finalize "$OUT"
+        else
+            run_stage prepare_review "$PYTHON" scripts/lecture_export.py review "$OUT" --roi-mode off
+        fi
     fi
 
     run_stage asr "$PYTHON" scripts/chunked_transcribe.py "$LOCAL" \

@@ -2,15 +2,17 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import json
 import sys
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from lecture_export import AUDIT_FILES, build_archive, build_roi_archive, prepare_review, slide_files, unify_directory
+from lecture_export import AUDIT_FILES, build_archive, build_roi_archive, prepare_review, slide_files, unify_directory, finalize_layout, verify_unified, recrop_directory
 
 
 def write_json(path, data):
@@ -153,6 +155,71 @@ class BundleTests(unittest.TestCase):
                          (old / "transcript.txt").read_bytes())
         with self.assertRaisesRegex(ValueError, "fresh destination"):
             unify_directory(old, destination)
+
+    def test_finalize_local_layout_and_exact_nas_copy(self):
+        fixture(self.root)
+        (self.root / "slides/review.tsv").write_text(
+            "filename\tstatus\tcomment\nframe_0001.jpg\tkeep\told note\nframe_0002.jpg\tpending\t\n")
+        original = self.root / "slides/frame_0001.jpg"
+        original_inode = original.stat().st_ino
+        finalize_layout(self.root)
+        self.assertFalse((self.root / "slide_roi").exists())
+        self.assertFalse((self.root / ".roi-finalize").exists())
+        self.assertEqual((self.root / "slides/frame_0001-uncrop.jpg").stat().st_ino, original_inode)
+        self.assertEqual(original.read_bytes(), b"crop")
+        self.assertFalse((self.root / "slides/frame_0002.jpg").exists())
+        self.assertNotIn("private full frame", (self.root / "slides_raw.json").read_text())
+        self.assertEqual((self.root / "transcript.txt").read_text(), "test")
+        review = self.root / "slides/review.tsv"
+        self.assertIn("frame_0002.jpg\tdiscard\tROI: no crop", review.read_text())
+        review.write_text("filename\tstatus\tcomment\nframe_0001.jpg\tduplicate\tmanual\nframe_0002.jpg\tdiscard\n")
+        finalize_layout(self.root)
+        build_archive(self.root, self.archive, "video", "zoom", include_source=True)
+        with tarfile.open(self.archive) as tar:
+            for name in ("slides/review.tsv", "slides/timestamps.json", "roi_report.json",
+                         "slides_raw.json", "slides/frame_0001.jpg", "slides/frame_0002-uncrop.jpg"):
+                self.assertEqual(tar.extractfile(name).read(), (self.root / name).read_bytes())
+            self.assertFalse(any(n.startswith("slide_roi/") for n in tar.getnames()))
+
+    def test_finalize_recovers_interrupted_switch(self):
+        fixture(self.root)
+        original_rename = os.rename
+        def interrupted(src, dst):
+            if Path(src).name == "slides_raw.json" and Path(src).parent.name == "new":
+                raise OSError("simulated interruption")
+            return original_rename(src, dst)
+        with patch("lecture_export.os.rename", side_effect=interrupted):
+            with self.assertRaisesRegex(OSError, "simulated interruption"):
+                finalize_layout(self.root)
+        self.assertTrue((self.root / ".roi-finalize").exists())
+        finalize_layout(self.root)
+        self.assertEqual(verify_unified(self.root)[1], ["frame_0001.jpg"])
+        self.assertFalse((self.root / ".roi-finalize").exists())
+        self.assertFalse((self.root / "slide_roi").exists())
+
+    def test_finalize_refuses_unrecognized_evidence(self):
+        fixture(self.root)
+        extra = self.root / "slides/manual-notes.txt"
+        extra.write_text("preserve")
+        with self.assertRaisesRegex(ValueError, "Unexpected files"):
+            finalize_layout(self.root)
+        self.assertEqual(extra.read_text(), "preserve")
+        self.assertTrue((self.root / "slide_roi").exists())
+
+    def test_finalized_original_hash_is_validated(self):
+        fixture(self.root)
+        finalize_layout(self.root)
+        (self.root / "slides/frame_0002-uncrop.jpg").write_bytes(b"damaged")
+        with self.assertRaisesRegex(ValueError, "Original frame hash mismatch"):
+            verify_unified(self.root)
+
+    def test_finalize_no_crops_preserves_all_originals(self):
+        fixture(self.root, crop=False)
+        finalize_layout(self.root)
+        names, crops, _ = verify_unified(self.root)
+        self.assertEqual(len(names), 2)
+        self.assertEqual(crops, [])
+        self.assertEqual(len(list((self.root / "slides").glob("*-uncrop.jpg"))), 2)
 
     def test_changed_source_or_crop_refuses_reuse(self):
         fixture(self.root)

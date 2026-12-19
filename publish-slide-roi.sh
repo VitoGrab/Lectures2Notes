@@ -26,7 +26,7 @@ AUTH="$(realpath -m -- "$AUTH")"
 OUT="$WORK/$DATE"
 REMOTE="$SMB_OUTPUT\\$DATE"
 TARGET="$DATE-unified"
-[[ -d "$OUT" && -f "$OUT/source.txt" && -f "$OUT/slide_roi/roi_report.json" ]] ||
+[[ -d "$OUT" && -f "$OUT/source.txt" && ( -f "$OUT/slide_roi/roi_report.json" || -f "$OUT/roi_report.json" ) ]] ||
     fail "Missing existing lecture or ROI: $OUT"
 [[ -r "$AUTH" && -x "$PYTHON" ]] || fail "Missing SMB auth file or Python interpreter"
 command -v smbclient >/dev/null || fail "smbclient is required"
@@ -44,29 +44,41 @@ fi
 TMP="$(mktemp -d "$SCRATCH_DIR/l2n-roi-$DATE-XXXXXX")"
 trap 'rm -rf -- "$TMP"' EXIT
 
-# Ensure the existing remote lecture refers to the same full-frame source.
-# Old crop-only packages have a different timeline/OCR; refuse to mix them.
-for rel in source.txt slides/timestamps.json slides_raw.json; do
-    name="${rel##*/}"
-    smbclient "$SMB_SHARE" -A "$AUTH" -D "$REMOTE" \
-        -c "get \"${rel//\//\\}\" \"$TMP/$name\""
-    cmp -s -- "$OUT/$rel" "$TMP/$name" ||
-        fail "NAS source differs or is missing: $REMOTE\\$rel"
-done
-
-# Read remote decisions, which may be newer than the locally generated table.
+# For a finalized WORK lecture the NAS is only a review copy. Preserve any
+# earlier NAS decisions in the old directory; the new sibling uses WORK's
+# exact canonical filenames and review table. For a legacy split WORK job
+# retain the compatibility behavior of merging the original NAS reviews.
 review_args=()
-if smbclient "$SMB_SHARE" -A "$AUTH" -D "$REMOTE" -c "get \"slides\review.tsv\" \"$TMP/original-review.tsv\""; then
-    review_args+=(--original-review "$TMP/original-review.tsv")
+if [[ -f "$OUT/roi_report.json" ]]; then
+    smbclient "$SMB_SHARE" -A "$AUTH" -D "$REMOTE" \
+        -c "get \"source.txt\" \"$TMP/source.txt\""
+    cmp -s -- "$OUT/source.txt" "$TMP/source.txt" || fail "NAS source differs: $REMOTE"
+    echo "[INFO] Existing NAS review remains unchanged; publishing the WORK review to $TARGET"
 else
-    fail "Cannot retrieve the original review. Copy the existing NAS package locally and migrate it with lecture_export.py unify."
-fi
-if smbclient "$SMB_SHARE" -A "$AUTH" -D "$REMOTE" -c 'cd "slide_roi"' >/dev/null 2>&1; then
-    smbclient "$SMB_SHARE" -A "$AUTH" -D "$REMOTE" -c "get \"slide_roi\roi_report.json\" \"$TMP/remote-report.json\""
-    cmp -s -- "$OUT/slide_roi/roi_report.json" "$TMP/remote-report.json" ||
-        fail "Remote ROI differs from WORK; migrate the existing NAS package with lecture_export.py unify."
-    smbclient "$SMB_SHARE" -A "$AUTH" -D "$REMOTE" -c "get \"slide_roi\slides\review.tsv\" \"$TMP/crop-review.tsv\""
-    review_args+=(--crop-review "$TMP/crop-review.tsv")
+    # Ensure the existing remote lecture refers to the same full-frame source.
+    # Old crop-only packages have a different timeline/OCR; refuse to mix them.
+    for rel in source.txt slides/timestamps.json slides_raw.json; do
+        name="${rel##*/}"
+        smbclient "$SMB_SHARE" -A "$AUTH" -D "$REMOTE" \
+            -c "get \"${rel//\//\\}\" \"$TMP/$name\""
+        cmp -s -- "$OUT/$rel" "$TMP/$name" ||
+            fail "NAS source differs or is missing: $REMOTE\\$rel"
+    done
+
+    # Read remote decisions, which may be newer than the locally generated table.
+    review_args=()
+    if smbclient "$SMB_SHARE" -A "$AUTH" -D "$REMOTE" -c "get \"slides\review.tsv\" \"$TMP/original-review.tsv\""; then
+        review_args+=(--original-review "$TMP/original-review.tsv")
+    else
+        fail "Cannot retrieve the original review. Copy the existing NAS package locally and migrate it with lecture_export.py unify."
+    fi
+    if smbclient "$SMB_SHARE" -A "$AUTH" -D "$REMOTE" -c 'cd "slide_roi"' >/dev/null 2>&1; then
+        smbclient "$SMB_SHARE" -A "$AUTH" -D "$REMOTE" -c "get \"slide_roi\roi_report.json\" \"$TMP/remote-report.json\""
+        cmp -s -- "$OUT/slide_roi/roi_report.json" "$TMP/remote-report.json" ||
+            fail "Remote ROI differs from WORK; migrate the existing NAS package with lecture_export.py unify."
+        smbclient "$SMB_SHARE" -A "$AUTH" -D "$REMOTE" -c "get \"slide_roi\slides\review.tsv\" \"$TMP/crop-review.tsv\""
+        review_args+=(--crop-review "$TMP/crop-review.tsv")
+    fi
 fi
 
 ARCHIVE="$TMP/roi.tar"

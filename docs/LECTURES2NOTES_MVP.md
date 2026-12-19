@@ -176,8 +176,9 @@ re-exported by the runner; use the standalone crop stage and
 `publish-slide-roi.sh` for existing full-frame NAS jobs.
 
 Video stages: extraction (legacy hash ROI), full-frame OCR, optional Zoom
-ROI crop and fresh OCR, slide review queue, chunked ASR, ASR audit, ASR
-review flags, NAS publication, local input cleanup. Audio-only files
+ROI crop and fresh OCR, local visual finalization (including the review
+queue), chunked ASR, ASR audit, ASR review flags, NAS publication, local
+input cleanup. Audio-only files
 skip all visual stages. The default `ROI_MODE=zoom` uses the experimental
 representative-frame crop; `ROI_MODE=off` explicitly prepares full-frame
 images instead (review for meeting UI and personal data before further
@@ -187,9 +188,10 @@ but verifies its source/crop hashes rather than silently reusing stale
 or manually changed images. If validation fails, inspect the existing
 ROI result; do not delete the original evidence.
 
-For a Zoom job the separate `slide_roi/` directory remains strictly
-internal WORK evidence for checkpoint/hash validation. The private NAS
-review bundle uses a single layout:
+For a Zoom job `WORK/DATE/` is the canonical study-source package.
+The crop engine temporarily generates `slide_roi/`; the runner validates
+its hashes and finalizes WORK before ASR. The private NAS review copy
+uses the very same filenames, IDs, JSON and review table:
 
     DATE/
       source.txt
@@ -223,13 +225,37 @@ table and collects audio. A human must review crop proposals and recover
 any essential missing image before sharing. The report's `export_eligible=false`
 remains unchanged; the NAS is a private review queue.
 
-The bundle is an explicit allowlist: ASR chunk checkpoints, raw media, logs,
-full-frame OCR and intermediate files stay local. The standalone
+Finalization stages the new layout using hard links to the existing JPEGs
+and metadata. It validates the originals, crops, timeline, OCR and review
+before publication, then removes the obsolete split directory and old
+full-frame OCR. Interrupted renames are recoverable by invoking finalization
+again; never copy an incomplete WORK job into the study repository.
+ASR artifacts and stage markers are not rewritten.
+
+The NAS archive uses an explicit allowlist: ASR chunk checkpoints, raw
+media, logs and intermediate files stay local. The standalone
 `lecture_export.py archive` defaults to crop-only imagery; the runner uses
 `--include-source` to include the originals as `*-uncrop.jpg`. The latter
 must remain private: study-repository ignore rules must exclude this suffix.
 A filename ignore does not approve any proposed crop or prevent personal
-information in overlapping overlays. The NAS
+information in overlapping overlays. The intended study workflow is:
+
+1. Run Lectures2Notes to completion; leave the generated TSV unchanged.
+2. Move/copy the completed `WORK/DATE/` directory into the appropriate
+   subject under the study repository (on the LXC, normally
+   `/srv/lectures2notes/output`). The study repo ignores originals and
+   local processing state; inspect staged files for unintended private data.
+   Commit the source artifacts.
+3. Review the matching NAS images from the Windows GUI and edit
+   `slides/review.tsv` there. Transfer just the reviewed TSV to the same
+   recording path in the study repository and commit that update.
+4. Begin LLM analysis only after review. Missing canonical JPEGs and
+   rejected/duplicate occurrences retain their time and transcript; only
+   approved, existing crops should be embedded. If a new manual crop is
+   needed, transfer that image and any corresponding OCR correction too.
+
+The NAS is a review copy, not the upstream source of the study repository.
+The runner does not commit, push or import human edits automatically. The NAS
 must permit creating/renaming directories and editing review files.
 The runner uploads into a unique `l2n-upload-*` sibling, applies the
 existing SYSTEM-attribute workaround to the exported slide files,
@@ -245,36 +271,53 @@ No live NAS image checksum verification is performed by the runner; keep the
 local work evidence. Review all study images for privacy and completeness;
 never add the uncropped originals or full-frame OCR to the study repository.
 
-### Convert an existing NAS lecture to the unified layout
+### Finalize an existing WORK lecture without re-transcription
 
-For an existing full-frame WORK job with its canonical ROI result, use the
-same configuration as the original job:
+For an old full-frame WORK job with no ROI result, first generate proposals:
 
     .venv/bin/python scripts/crop_zoom_slides.py "$WORK/2025-10-07"
+
+If the canonical `slide_roi/` result already exists, skip that command.
+Then finalize in place:
+
+    .venv/bin/python scripts/lecture_export.py finalize "$WORK/2025-10-07"
+
+The existing ASR outputs, originals and local review decisions are retained.
+The old full-frame OCR and split ROI staging directory are removed only
+after the new layout passes validation. A valid finalized WORK directory
+can be finalized again without overwriting its review. Unexpected extra
+files within the managed visual directories are refused rather than deleted.
+Alternative experimental ROI directories must be handled separately.
+
+If a fresh NAS review copy is needed:
+
     ./publish-slide-roi.sh 2025-10-07
 
-Skip the crop command if WORK already contains a validated `slide_roi/`.
-The publisher compares the remote original source identifier, timeline
-and OCR JSON against local evidence, retrieves the existing remote review
-and, if present, the matching remote ROI review. It builds a complete
-new unified bundle from WORK (including existing ASR outputs), uploads
-to a unique temporary sibling and renames it to `2025-10-07-unified`
-without overwrite. The original NAS directory remains untouched.
-A previously published unified sibling is skipped. A missing or mismatched
-source, review or ROI fails rather than mixing recordings. No inference
-or media download is involved. Scratch archives remain under
-`SCRATCH_DIR` (normally tmpfs). Remote original JPEG hashes are not
-downloaded or verified.
+The publisher creates a new `2025-10-07-unified` sibling without overwriting
+the previous remote package. With finalized WORK, it publishes the exact
+local review; previous human decisions on the old NAS remain there and
+must be transferred separately. The legacy split-WORK compatibility path
+still verifies the old original metadata and merges remote review tables.
+If preserving old NAS decisions in the new review copy matters, use the
+legacy publisher before in-place finalization, or transfer those decisions
+manually. No ASR or video decoding is involved.
 
-For a downloaded existing dual-layout bundle with `slide_roi/`, use:
+For an existing downloaded split bundle, `lecture_export.py unify OLD
+--destination NEW` remains a non-destructive alternative to finalization.
 
-    .venv/bin/python scripts/lecture_export.py unify "/path/to/old" --destination "/path/to/new"
+### Re-run ROI using retained originals
 
-This validates the original/crop hashes and merges the old review tables
-into a new directory, carrying forward existing allowlisted ASR files
-without re-transcription. The destination must be fresh. Compare the
-result before replacing the old private NAS directory manually. Original
-evidence and human reviews are not deleted.
+    .venv/bin/python scripts/lecture_export.py recrop "$WORK/2025-10-07" \
+      --destination "$WORK/2025-10-07-recrop" --languages pol+eng --psm 11
+
+This verifies the current finalized package, reconstructs the pre-crop
+timeline from the existing occurrence metadata, regenerates full-frame
+OCR on the retained `*-uncrop.jpg` originals and runs the same Zoom ROI
+engine. It finalizes a **new** sibling, copies available ASR artifacts
+unchanged and leaves the prior package intact. Changed previously accepted
+crops are queued for re-review with their prior decision preserved in the
+comment. No media extraction or ASR is required. The operation cannot recover
+a slide absent from the original extraction.
 
 Tests (synthetic artifacts and mocked inference/SMB integration):
 
@@ -285,11 +328,11 @@ Tests (synthetic artifacts and mocked inference/SMB integration):
 
 Keep `transcript.json`, `transcript.txt`, `asr_suspects.json`, the ASR audit pack when applicable,
 `slides/timestamps.json`, representative JPEGs and `slides_raw.json`.
-Collect existing artifacts locally immediately, even before ROI automation.
-Review/crop images and remove meeting UI/personal information from OCR
-before adding them to a separate private study repository. Do not copy
-whole processing directories or commit ambiguous full-screen captures
-automatically. Keep processing evidence and backups locally.
+Move/copy only completed, finalized WORK packages into the separate private
+study repository. Exclude the originals and processing intermediates
+through its ignore rules; inspect staged files. Review the NAS copy, then
+commit the updated review TSV before LLM analysis. Keep uncropped images
+locally for correction; never publish full-frame images or OCR to Git.
 The separate LLM study project will produce the Markdown files, group
 lectures by subject and maintain cumulative exam summaries, evidence-linked
 exam hints and predicted questions. The LXC does not generate Markdown.
