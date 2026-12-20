@@ -20,6 +20,18 @@ in the finished note should be attachable to a moment in the transcript and to
 the slide that was on screen at that moment. Most of the machinery here exists
 to make that link trustworthy rather than plausible.
 
+## Local CPU workflow (Lectures2Notes MVP)
+
+This fork also provides a tested Linux/LXC workflow for Polish lecture
+recordings, tailored to collecting evidence for separate note-writing tools.
+It supports resumable chunked CPU transcription, ASR audits, automatic Zoom
+slide cropping, Tesseract OCR, global duplicate proposals, human slide review,
+and optional NAS export. Processing can run sequentially for a batch of
+recordings. Original frames and timestamped occurrences are preserved.
+
+See [the local CPU MVP guide](docs/LECTURES2NOTES_MVP.md) for setup,
+configuration, review and export. The upstream workflow below remains available.
+
 ## Why this exists
 
 Rehabilitation-medicine courses are notoriously hard to take notes on. Manual
@@ -37,7 +49,7 @@ verifying, and the video is one click away from both.
 
 ## Requirements
 
-- **Tested on Windows 11** with an NVIDIA RTX 3070 Ti (8 GB). Linux and macOS are untested.
+- **Upstream GPU workflow:** tested on Windows 11 with an NVIDIA RTX 3070 Ti (8 GB). The fork’s local CPU profile has been tested on Linux/LXC; macOS is untested.
 - **Python 3.12** and **`ffmpeg` / `ffprobe` on PATH** (not optional).
 - **An NVIDIA GPU (8 GB+) is the fast path, not a requirement.** Without one, transcription falls back to CPU
   automatically and prints an ETA first; a 60-minute lecture then takes hours instead of minutes.

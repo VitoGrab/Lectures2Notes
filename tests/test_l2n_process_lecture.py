@@ -286,10 +286,10 @@ class ProcessTests(unittest.TestCase):
         self.assertNotEqual(run.returncode, 0)
         self.assertEqual(alternate.read_text(), "manual alternative")
         run = subprocess.run(["bash", str(self.repo / "prereview-slides.sh"),
-                              "--output-name", "review.auto-v2.tsv", DATE],
+                              "--output-name", "review.auto-recheck.tsv", DATE],
                              env=self.env, capture_output=True, text=True, timeout=30)
         self.assertEqual(run.returncode, 0, run.stdout+run.stderr)
-        self.assertTrue((remote / "slides/review.auto-v2.tsv").exists())
+        self.assertTrue((remote / "slides/review.auto-recheck.tsv").exists())
         self.assertEqual(alternate.read_text(), "manual alternative")
         self.assertEqual((remote / "slides/review.tsv").read_text(), "human review")
 

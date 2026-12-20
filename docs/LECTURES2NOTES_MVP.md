@@ -250,7 +250,7 @@ remains unchanged; the NAS is a private review queue.
 
 After visual finalization, `scripts/prereview_slides.py OUT --apply`
 compares every canonical candidate pair, including nonadjacent repetitions.
-Version `auto-v3` uses normalized RGB pixel differences at two resolutions
+The pre-review uses normalized RGB pixel differences at two resolutions
 (192x144 and 384x288), global and local tile checks, and aspect ratio.
 Near-identical images may match despite small brightness, resampling, cursor,
 player-control or OCR differences. Detailed checks protect localized changes
@@ -267,6 +267,8 @@ collapsing distinct slides. The latest member is proposed as `keep`, earlier
 ones as `duplicate` with a reference to that filename. Progressive text reveal
 is accepted only when the later image appears to retain the earlier evidence.
 
+Automatic keep and duplicate comments use the stable `auto:` prefix.
+Existing versioned comments remain valid and are not rewritten.
 Duplicate comments include the visual similarity to their representative.
 For each kept group, the comment lists up to three other kept representatives
 with at least 75% visual similarity (highest scores first). The percentage is
@@ -290,16 +292,16 @@ Regression benchmarks (private study-source images are not stored in this
 repository):
 
 - Pathophysiology, 2026-11-17: 11 occurrences -> 5 keep, 1 duplicate, 5 discard
-  (same result as v1; resampled clinical-slide return 1013 -> 1031).
+  (resampled clinical-slide return 1013 -> 1031).
 - Dermatology, 2025-11-04, study repo commit `314fc96664dc4105e1a525aa2dffa8bb9f4677b7`:
-  90 occurrences -> 64 keep, 13 duplicate, 13 discard, vs. v1 74/3/13.
+  90 occurrences -> 64 keep, 13 duplicate, 13 discard, vs. 74/3/13 with the initial algorithm.
   All 13 pairs agreed with the prior review or the user's additional
   confirmations, allowing a different representative within the same group.
   The complex image reveal ending in 0947 remains a manual-review candidate
   (0917: 80.3% visual similarity), not a merged animation group.
   Benchmark read only retained crops and verified their hashes; local WORK
   still requires the retained originals for normal validation.
-  v3 preserves the same 90 statuses on this benchmark.
+  Zoom/pan hints and cursor-only matching preserve the same 90 statuses.
 - Additional image-only samples: seven zoom/pan views all retain `keep`
   and receive aligned hints. Two near-identical views (2217 and 2222),
   differing mainly by cursor motion, produce `duplicate` and `keep`
@@ -313,15 +315,16 @@ For already processed WORK packages, without touching `review.tsv`:
 
 The helper compares local and NAS source/visual metadata and sends only
 `slides/review.auto.tsv`, with no overwrite of a different existing
-alternate file. Use a fresh alternate filename to preserve a previous
-automatic review (including its human edits):
+alternate file. The default name does not contain an algorithm version.
+If an earlier automatic review differs, keep it and choose a descriptive
+name for the new proposal (including when the earlier file has human edits):
 
-    ./prereview-slides.sh --output-name review.auto-v3.tsv --all
+    ./prereview-slides.sh --output-name review.auto-recheck.tsv --all
 
 It accepts unified or full-frame packages; finalize old split ROI packages first. Use `--nas-unified` if the NAS review copy has
 the DATE-unified suffix. The local-only equivalent is:
 
-    .venv/bin/python scripts/prereview_slides.py "$OUT" --output-name review.auto-v3.tsv
+    .venv/bin/python scripts/prereview_slides.py "$OUT" --output-name review.auto-recheck.tsv
 
 Use `--roi-mode off` for explicitly full-frame packages. The alternate
 table is a fresh proposal, independent of prior human decisions; review

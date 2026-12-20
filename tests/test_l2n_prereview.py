@@ -41,13 +41,14 @@ class PreReviewTests(unittest.TestCase):
         rows = proposals(self.root, "off")
         self.assertEqual([r[1] for r in rows], ["duplicate", "keep", "keep"])
         self.assertIn(names[-1], rows[0][2])
+        self.assertTrue(all(r[2].startswith("auto: ") for r in rows))
         review = self.root / "slides/review.tsv"
         before = review.read_bytes()
         run(self.root, "off", False)
         self.assertEqual(review.read_bytes(), before)
         run(self.root, "off", True)
         self.assertIn(b"duplicate", review.read_bytes())
-        review.write_text(review.read_text().replace("duplicate", "discard"))
+        review.write_text(review.read_text().replace("duplicate", "discard").replace("auto:", "auto-v2:"))
         modified = review.read_bytes()
         run(self.root, "off", True)
         self.assertEqual(review.read_bytes(), modified)
@@ -190,21 +191,23 @@ class PreReviewTests(unittest.TestCase):
         self.assertEqual([r[1] for r in rows],["keep"]*3)
         self.assertTrue(all("similar (zoom/pan)" not in r[2] for r in rows))
 
-    def test_versioned_alternate_preserves_other_reviews(self):
+    def test_named_alternate_preserves_other_reviews(self):
         a = Image.new("RGB", (480, 360), "white")
         self.fixture([a,a], ["", ""])
         review = self.root / "slides/review.tsv"
         before = review.read_bytes()
         previous = self.root / "slides/review.auto.tsv"
         previous.write_text("existing version")
-        output = run(self.root, "off", False, "review.auto-v2.tsv")
-        self.assertEqual(output.name, "review.auto-v2.tsv")
+        output = run(self.root, "off", False, "review.auto-recheck.tsv")
+        self.assertEqual(output.name, "review.auto-recheck.tsv")
         self.assertEqual(previous.read_text(), "existing version")
+        legacy = run(self.root, "off", False, "review.auto-v2.tsv")
+        self.assertEqual(legacy.read_bytes(), output.read_bytes())
         self.assertEqual(review.read_bytes(), before)
         with self.assertRaises(ValueError):
             run(self.root, "off", False, "review.tsv")
         with self.assertRaises(ValueError):
-            run(self.root, "off", False, "../review.auto-v2.tsv")
+            run(self.root, "off", False, "../review.auto-recheck.tsv")
         output.write_text("human edit")
         with self.assertRaises(ValueError):
             run(self.root, "off", False, output.name)

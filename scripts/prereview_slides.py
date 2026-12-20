@@ -19,7 +19,6 @@ from slide_registration import aligned_similarity, registration_feature
 from lecture_export import (AUTO_DISCARD, file_at, read_json, read_review,
                             verify_unified, is_unified, slide_files, write_review)
 
-VERSION = "auto-v3"
 SUGGESTION_MINIMUM = 75.0
 SUGGESTION_LIMIT = 3
 # Only a small lower strip may contain player controls. Never exclude it
@@ -324,7 +323,7 @@ def proposals(root, roi_mode):
             if score >= SUGGESTION_MINIMUM:
                 similar.append((score, other))
         similar.sort(key=lambda t: (-t[0], abs(t[1]-last), t[1]))
-        comment = f"{VERSION}: last of {len(group)} occurrence(s)"
+        comment = f"auto: last of {len(group)} occurrence(s)"
         if similar:
             comment += "; similar (visual only): " + ", ".join(
                 f"{order[j]} {score:.1f}%" for score,j in similar[:SUGGESTION_LIMIT])
@@ -349,7 +348,7 @@ def proposals(root, roi_mode):
         result[rep] = ("keep", comment)
         for i in group[1:]:
             score = similarities[i,last]
-            result[order[i]] = ("duplicate", f"{VERSION}: {rep}; {matches[i,last]}; visual {score:.1f}%")
+            result[order[i]] = ("duplicate", f"auto: {rep}; {matches[i,last]}; visual {score:.1f}%")
 
     return [(n, *result[n]) for n in names]
 
