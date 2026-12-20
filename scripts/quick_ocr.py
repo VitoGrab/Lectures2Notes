@@ -254,7 +254,15 @@ def main():
     for idx, s in enumerate(slides):
         first_ts = s.get("first_ts", s["timestamp"])
         end_ts = s["timestamp"]
-        time_str = f"{fmt_hms(first_ts)}-{fmt_hms(end_ts)}"
+        # Classroom photographs are point observations, not slide intervals.
+        # Untimed photos retain their image and OCR without a fabricated time.
+        timing_kind = s.get("timing_kind")
+        if timing_kind == "unknown_photo_time" and first_ts is None and end_ts is None:
+            time_str = "unknown"
+        else:
+            time_str = f"{fmt_hms(first_ts)}-{fmt_hms(end_ts)}"
+        timing_fields = {"timing_kind": timing_kind} if timing_kind in (
+            "photo_event", "unknown_photo_time") else {}
         img_path = contained_path(slides_dir, s["filename"], what="slide filename")
 
         if not os.path.isfile(img_path):
@@ -272,6 +280,7 @@ def main():
                 "timestamp_start": first_ts,
                 "timestamp_end": end_ts,
                 "time_str": time_str,
+                **timing_fields,
                 "missing_frame": True,
                 "ocr": {
                     "quick_text": "",
@@ -321,6 +330,7 @@ def main():
             "timestamp_start": first_ts,
             "timestamp_end": end_ts,
             "time_str": time_str,
+            **timing_fields,
             "missing_frame": False,
             "ocr": {
                 "quick_text": quick_text,

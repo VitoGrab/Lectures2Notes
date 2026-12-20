@@ -462,6 +462,27 @@ def build_archive(root: Path, archive: Path, media_type: str, roi_mode: str,
                                              original_review, crop_review))
             else:
                 files.extend(visual_members(root, roi_mode))
+        elif media_type == "exercise":
+            # Classroom photos have no Zoom ROI. Their source timing report is
+            # required to distinguish point events from unaligned images.
+            dirs.append("slides")
+            report = read_json(root, "photo_timing.json")
+            timeline = read_json(root, "slides/timestamps.json")
+            rows = report["photos"]
+            if (report.get("kind") != "classroom_photos" or report.get("schema") != 1
+                    or [r["filename"] for r in rows] != [r["filename"] for r in timeline]):
+                raise ValueError("Photo timing report does not match the timeline")
+            raw = read_json(root, "slides_raw.json")
+            for row, event, ocr in zip(rows, timeline, raw, strict=True):
+                offset = row["offset_s"]
+                name = row["filename"]
+                if (not FRAME.fullmatch(name) or offset != event["first_ts"]
+                        or offset != event["timestamp"] or offset != ocr["timestamp_start"]
+                        or offset != ocr["timestamp_end"]
+                        or sha(file_at(root, "slides/" + name)) != row["output_sha256"]):
+                    raise ValueError(f"Photo evidence changed: {name}")
+            files.extend(visual_members(root, "off"))
+            files.append((file_at(root, "photo_timing.json"), "photo_timing.json"))
         write_archive(archive, dirs, files)
 
 
@@ -518,7 +539,7 @@ def main():
     parser.add_argument("action", choices=("verify-roi", "review", "archive", "roi-archive", "unify", "finalize", "recrop"))
     parser.add_argument("out_dir", type=Path)
     parser.add_argument("--roi-mode", choices=("zoom", "off"), default="zoom")
-    parser.add_argument("--media-type", choices=("audio", "video"), default="video")
+    parser.add_argument("--media-type", choices=("audio", "video", "exercise"), default="video")
     parser.add_argument("--archive", type=Path)
     parser.add_argument("--include-source", action="store_true",
                         help="Private NAS archive: retain -uncrop.jpg originals")
