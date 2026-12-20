@@ -164,6 +164,26 @@ directories if different recordings share a date.
     # Edit .env and create the configured SMB output parent directory.
     ./process-lecture.sh "lecture 2026-01-02.mkv"
 
+For batch collection, pass several source filenames as separate arguments
+or use a text file containing one literal filename per line:
+
+    ./process-lecture.sh "lecture 2026-01-02.mkv" "lecture 2026-01-09.mkv"
+    ./process-lecture.sh --list /path/to/lectures.txt
+
+The short option `-l` is equivalent to `--list`. Arguments and list files
+may be mixed and are processed in the given order. List paths are relative
+to the caller's working directory; use UTF-8 (Windows BOM/CRLF accepted).
+Blank lines are ignored, filenames with spaces are kept intact, and no
+shell expansion is applied to list contents. Each recording runs in an
+independent Bash process, sequentially, with the same configuration.
+Ordinary failures do not stop the queue; the final summary lists every
+recording and its exit status. Already completed jobs count as successes.
+A batch exits with status 1 if any job fails, or 0 if all succeed; a single
+job retains its own exit code. Invalid arguments or an unreadable list
+are rejected before processing. An interrupted or terminated job stops
+the queue. Rerunning the batch resumes incomplete jobs and skips completed
+recordings without replacing their NAS review.
+
 The date is read from YYYY-MM-DD or DD.MM.YYYY in the filename. One distinct
 recording per date is supported in each WORK directory; the runner refuses
 to mix different recordings. Input is copied from SMB into an atomic local

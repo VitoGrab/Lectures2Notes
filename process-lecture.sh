@@ -1,11 +1,108 @@
 #!/usr/bin/env bash
-# Run a resumable local lecture job and publish a review bundle to a private NAS.
+# Run resumable local lecture jobs sequentially and publish review bundles to a private NAS.
 set -Eeuo pipefail
 
-cd -- "$(dirname -- "$(realpath -- "$0")")"
+SCRIPT="$(realpath -- "$0")"
+
+usage() {
+    printf 'Usage: %s <filename> [<filename> ...]\n' "${0##*/}"
+    printf '       %s --list <file> [-l <file> ...]\n' "${0##*/}"
+    printf 'List files contain one literal source filename per line (UTF-8).\n'
+}
+
+run_batch() {
+    local -a media_files=() lines=() results=()
+    local list line media rc i total succeeded=0 failed=0 interrupted=0
+    while (( $# )); do
+        case "$1" in
+            -h|--help) usage; return 0 ;;
+            -l|--list)
+                if [[ $# -lt 2 || ! -f "$2" || ! -r "$2" ]]; then
+                    printf '[ERROR] A readable list file is required: %s\n' "${2:-<missing>}" >&2
+                    return 2
+                fi
+                list="$2"
+                # Read before changing directory or starting any jobs. Do not
+                # split on spaces, expand globs, or interpret shell syntax.
+                mapfile -t lines < "$list"
+                if (( ${#lines[@]} )); then
+                    lines[0]="${lines[0]#$'\xef\xbb\xbf'}"
+                fi
+                for line in "${lines[@]}"; do
+                    line="${line%$'\r'}"
+                    [[ "$line" =~ ^[[:space:]]*$ ]] || media_files+=("$line")
+                done
+                shift 2 ;;
+            --)
+                shift
+                media_files+=("$@")
+                break ;;
+            -*)
+                printf '[ERROR] Unknown option: %s\n' "$1" >&2
+                usage >&2
+                return 2 ;;
+            *) media_files+=("$1"); shift ;;
+        esac
+    done
+    total=${#media_files[@]}
+    if (( total == 0 )); then
+        usage >&2
+        return 2
+    fi
+
+    for ((i=0; i<total; i++)); do
+        media="${media_files[i]}"
+        printf '\n[BATCH %d/%d] %s\n' "$((i+1))" "$total" "$media"
+        # A fresh Bash process is essential: invoking the existing job as a
+        # conditional shell function would suppress errexit inside the job.
+        if bash "$SCRIPT" --single-job "$media"; then
+            rc=0
+            succeeded=$((succeeded+1))
+        else
+            rc=$?
+            failed=$((failed+1))
+            printf '[BATCH FAILED] %s (exit %d)\n' "$media" "$rc" >&2
+        fi
+        results+=("$rc")
+        # Respect an interrupted/terminated job instead of starting another.
+        if (( rc == 130 || rc == 143 )); then
+            interrupted="$rc"
+            break
+        fi
+    done
+
+    printf '\n[BATCH SUMMARY] %d succeeded, %d failed, %d not run (%d total)\n' \
+        "$succeeded" "$failed" "$((total-${#results[@]}))" "$total"
+    for ((i=0; i<total; i++)); do
+        if (( i >= ${#results[@]} )); then
+            printf '  NOT RUN  %s\n' "${media_files[i]}"
+        elif (( results[i] == 0 )); then
+            printf '  OK       %s\n' "${media_files[i]}"
+        else
+            printf '  FAILED   %s (exit %d)\n' "${media_files[i]}" "${results[i]}"
+        fi
+    done
+    if (( interrupted )); then
+        return "$interrupted"
+    elif (( total == 1 )); then
+        return "${results[0]}"
+    elif (( failed )); then
+        return 1
+    fi
+    return 0
+}
+
+# Internal child entry point, not part of the batch-facing interface.
+if [[ "${1:-}" != --single-job ]]; then
+    run_batch "$@"
+    exit 0
+fi
+shift
+[[ $# == 1 && -n "$1" ]] || { usage >&2; exit 2; }
+
+cd -- "$(dirname -- "$SCRIPT")"
 REPO="$PWD"
-MEDIA="${1:?Usage: $0 <filename>}"
-[[ $# == 1 ]] || { echo "Usage: $0 <filename>" >&2; exit 2; }
+MEDIA="$1"
 STAGE="Initialization"
 STATUS=""
 

@@ -35,6 +35,8 @@ elif script == "crop_zoom_slides.py":
     root = Path(args[0])
     (root / "mock_roi").rename(root / "slide_roi")
 elif script == "chunked_transcribe.py":
+    if Path(args[0]).name == os.environ.get("L2N_FAIL_ASR_MEDIA"):
+        sys.exit(int(os.environ.get("L2N_FAIL_ASR_CODE", "42")))
     root = Path(args[args.index("--output-dir")+1])
     for name in ("transcript.json", "transcript.txt", "asr_suspects.json"):
         (root / name).write_text("test")
@@ -109,8 +111,88 @@ class ProcessTests(unittest.TestCase):
         }.items())+"\n")
 
     def run_job(self, media=MEDIA, **kwargs):
-        return subprocess.run(["bash", str(self.repo / "process-lecture.sh"), media],
-                              env=dict(self.env, **kwargs), capture_output=True, text=True, timeout=30)
+        return self.run_batch(media, **kwargs)
+
+    def run_batch(self, *args, **kwargs):
+        return subprocess.run(["bash", str(self.repo / "process-lecture.sh"), *args],
+                              cwd=self.root, env=dict(self.env, **kwargs),
+                              capture_output=True, text=True, timeout=30)
+
+    def add_media(self, media):
+        (self.nas / "incoming" / media).write_bytes(b"mock media")
+        return media
+
+    def test_batch_continues_after_asr_failure_and_resumes(self):
+        first = MEDIA
+        failing = self.add_media("Lecture 2026-01-03.mkv")
+        last = self.add_media("Wykład 2026-01-04.m4a")
+        run = self.run_batch(first, failing, last, L2N_FAIL_ASR_MEDIA=failing)
+        self.assertEqual(run.returncode, 1, run.stdout+run.stderr)
+        self.assertIn("[BATCH SUMMARY] 2 succeeded, 1 failed, 0 not run (3 total)", run.stdout)
+        self.assertIn(f"  OK       {first}", run.stdout)
+        self.assertIn(f"  FAILED   {failing} (exit 42)", run.stdout)
+        self.assertIn(f"  OK       {last}", run.stdout)
+        self.assertLess(run.stdout.index(f"[BATCH 1/3] {first}"),
+                        run.stdout.index(f"[BATCH 2/3] {failing}"))
+        self.assertLess(run.stdout.index(f"[BATCH 2/3] {failing}"),
+                        run.stdout.index(f"[BATCH 3/3] {last}"))
+        self.assertTrue((self.nas / "outgoing" / "2026-01-02").exists())
+        self.assertTrue((self.nas / "outgoing" / "2026-01-04").exists())
+        self.assertFalse((self.nas / "outgoing" / "2026-01-03").exists())
+        self.assertTrue((self.base / "input" / failing).exists())
+        status = self.base / "work" / "2026-01-03" / "status"
+        self.assertIn("asr | Exit: 42", (status / "error").read_text())
+        self.assertFalse((status / "asr.done").exists())
+        rerun = self.run_batch(first, failing, last)
+        self.assertEqual(rerun.returncode, 0, rerun.stdout+rerun.stderr)
+        self.assertIn("[BATCH SUMMARY] 3 succeeded, 0 failed, 0 not run (3 total)", rerun.stdout)
+        self.assertTrue((status / "completed.done").exists())
+        self.assertEqual(self.trace.read_text().count("chunked_transcribe.py"), 4)
+
+    def test_batch_list_accepts_windows_text_and_literal_filenames(self):
+        first = self.add_media("Wykład z dermatologii 2026-01-03.m4a")
+        last = self.add_media("Wykład 2026-01-04 (część 1).m4a")
+        # Relative list path is resolved from the caller's working directory;
+        # a Windows UTF-8 BOM, CRLF and an unterminated final line are accepted.
+        filename = "lista nagrań.txt"
+        (self.root / filename).write_bytes(
+            ("\ufeff" + first + "\r\n\r\n  \r\n" + last).encode("utf-8"))
+        run = self.run_batch("--list", filename)
+        self.assertEqual(run.returncode, 0, run.stdout+run.stderr)
+        self.assertIn("[BATCH SUMMARY] 2 succeeded, 0 failed, 0 not run (2 total)", run.stdout)
+        self.assertLess(run.stdout.index(first), run.stdout.index(last))
+        for date, media in (("2026-01-03", first), ("2026-01-04", last)):
+            self.assertEqual((self.base / "work" / date / "source.txt").read_text().strip(), media)
+
+    def test_batch_mixed_inputs_continues_after_invalid_filename(self):
+        last = self.add_media("Audio 2026-01-03.m4a")
+        (self.root / "list.txt").write_text("invalid.file\n" + last + "\n")
+        run = self.run_batch(MEDIA, "-l", "list.txt")
+        self.assertEqual(run.returncode, 1, run.stdout+run.stderr)
+        self.assertIn("[BATCH SUMMARY] 2 succeeded, 1 failed, 0 not run (3 total)", run.stdout)
+        self.assertIn("  FAILED   invalid.file (exit 1)", run.stdout)
+        self.assertTrue((self.base / "work" / "2026-01-03/status/completed.done").exists())
+
+    def test_batch_invalid_list_rejected_before_starting_any_jobs(self):
+        run = self.run_batch(MEDIA, "--list", "missing.txt")
+        self.assertEqual(run.returncode, 2, run.stdout+run.stderr)
+        self.assertFalse(self.base.exists())
+        self.assertFalse(self.trace.exists())
+        (self.root / "empty.txt").write_text("\n \t\n")
+        self.assertEqual(self.run_batch("--list", "empty.txt").returncode, 2)
+
+    def test_batch_single_job_preserves_failure_exit_code(self):
+        run = self.run_job(L2N_FAIL_ASR_MEDIA=MEDIA)
+        self.assertEqual(run.returncode, 42, run.stdout+run.stderr)
+        self.assertIn(f"  FAILED   {MEDIA} (exit 42)", run.stdout)
+
+    def test_batch_interrupted_job_does_not_start_next(self):
+        last = self.add_media("Audio 2026-01-03.m4a")
+        run = self.run_batch(MEDIA, last, L2N_FAIL_ASR_MEDIA=MEDIA, L2N_FAIL_ASR_CODE="130")
+        self.assertEqual(run.returncode, 130, run.stdout+run.stderr)
+        self.assertIn("[BATCH SUMMARY] 0 succeeded, 1 failed, 1 not run (2 total)", run.stdout)
+        self.assertIn(f"  NOT RUN  {last}", run.stdout)
+        self.assertFalse((self.base / "work" / "2026-01-03").exists())
 
     def test_video_order_and_resume(self):
         run = self.run_job(L2N_FAIL_UPLOAD="1")
