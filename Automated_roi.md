@@ -96,6 +96,14 @@ For audio-only jobs, skip all visual steps.
   ribbon instead retains the complete shared application area (minus Zoom
   border and overlay), because lectures can be delivered in editing mode.
   No inner slide crop or content rejection is attempted in this case.
+  For green slide backgrounds, the v4 detector retries failed global frame
+  projections with thin horizontal bands supported on both dark side margins,
+  verifying all four edges. A stronger banner color threshold separates the
+  vivid label from lime artwork when the original mask merges them; label OCR
+  may also retry below the top frame line to avoid compression artifacts.
+  The localized frame fallback requires dark side margins; it is not a general
+  detector for slides whose background is indistinguishable from the frame or
+  label. Local OCR and geometry are still required.
   Both geometry profiles are selected independently for each frame; sharing
   layout can change within one recording.
   Unsupported layouts, ambiguous edges or unconfirmed labels yield `unknown`,
@@ -195,6 +203,16 @@ every output visually, or demonstrate general Zoom/Teams detection. The ROI
 stage still makes no keep/discard decision: unknown originals remain locally
 available. Both profiles are ready for review-assisted Zoom collection;
 unattended acceptance and timeline-aware extraction remain separate work.
+
+Green-background regression (2026-12-20, two supplied 1920x1080 frames):
+frame 1696 previously had no green-banner candidate; frame 2035 had a banner
+but ambiguous side edges. Both now produce a letterboxed slide proposal.
+Both also succeed after JPEG quality 95, 85 and 65 recompression (local
+Tesseract `eng`). The prior 11 unbordered and six bordered source frames
+retain their classifications and exact crop boxes. Synthetic regressions
+cover green backgrounds in both layouts, compression, missing/unconfirmed
+labels and retrying OCR below the border. No production screenshots are
+committed as fixtures.
 
 Keep the report locally with original evidence; manually approve images and
 OCR before study-repository import. No automatic import or Markdown here.

@@ -40,12 +40,12 @@ def runs(indices):
             for a in np.split(indices, np.where(np.diff(indices) > 1)[0] + 1)]
 
 
-def green_banners(image: Image.Image) -> list[Box]:
+def green_banners(image: Image.Image, min_green_red: int = 65) -> list[Box]:
     """Find broad saturated green strips, not thin green participant borders."""
     w, h = image.size
     a = np.asarray(image.convert('RGB'), dtype=np.int16)
     r, g, b = a.transpose(2, 0, 1)
-    mask = (g >= 140) & (g - r >= 65) & (g - b >= 50)
+    mask = (g >= 140) & (g - r >= min_green_red) & (g - b >= 50)
     mask[:int(.04 * h)] = False
     mask[int(.70 * h):] = False
     candidates = []
@@ -121,30 +121,62 @@ def green_share_frames(image: Image.Image) -> list[ShareFrame]:
           if b-a <= max(3, .012*h)]
     xs = [(a, b) for a, b in runs(np.flatnonzero(mask.sum(axis=0) >= .27*h))
           if b-a <= max(3, .012*w)]
-    if len(ys) > 16 or len(xs) > 16:
+    if len(xs) > 16:
         return []
-    frames = []
-    for i, (x0, x1) in enumerate(xs):
-        for x2, x3 in xs[i+1:]:
-            width = x3-x0
-            if width < .40*w:
-                continue
-            for j, (y0, y1) in enumerate(ys):
-                for y2, y3 in ys[j+1:]:
-                    height = y3-y0
-                    if height < .35*h or not .9 <= width/height <= 3.2:
-                        continue
-                    if x1 >= x2 or y1 >= y2:
-                        continue
-                    # Top can be hidden by the view-options overlay. Bottom
-                    # and sides must be strongly supported along their spans.
-                    top = mask[y0:y1, x0:x3].any(axis=0).mean()
-                    bottom = mask[y2:y3, x0:x3].any(axis=0).mean()
-                    left = mask[y0:y3, x0:x1].any(axis=1).mean()
-                    right = mask[y0:y3, x2:x3].any(axis=1).mean()
-                    if top >= .70 and min(bottom, left, right) >= .84:
-                        frames.append(ShareFrame((x0,y0,x3,y3), (x1,y1,x2,y2)))
-    return frames
+    dark = rgb.max(axis=2) < 45
+
+    def rectangles(local_edges: bool) -> list[ShareFrame]:
+        frames = []
+        for i, (x0, x1) in enumerate(xs):
+            for x2, x3 in xs[i+1:]:
+                width = x3-x0
+                if width < .40*w or x1 >= x2:
+                    continue
+                horizontal = ys
+                if local_edges:
+                    # A green slide can merge all horizontal projections into
+                    # one broad run. Look for thin top/bottom bands in the
+                    # narrow inside strips just next to the two vertical
+                    # edges; ignore the central slide (e.g. green artwork).
+                    # Both sides must support the same band. This deliberately
+                    # abstains if the strips themselves are solid green.
+                    span = max(3, round(.025*width))
+                    left_strip = mask[:, x1:x1+span]
+                    right_strip = mask[:, x2-span:x2]
+                    supported = ((left_strip.mean(axis=1) >= .65) &
+                                 (right_strip.mean(axis=1) >= .65))
+                    horizontal = [(a,b) for a,b in runs(np.flatnonzero(supported))
+                                  if b-a <= max(3,.012*h)]
+                if len(horizontal) > 16:
+                    continue
+                for j, (y0, y1) in enumerate(horizontal):
+                    for y2, y3 in horizontal[j+1:]:
+                        height = y3-y0
+                        if height < .35*h or not .9 <= width/height <= 3.2:
+                            continue
+                        if y1 >= y2:
+                            continue
+                        if local_edges:
+                            # This fallback is specifically for a letterbox.
+                            # Reject a green slide's own vertical edge (which
+                            # can also look thin after compression) by requiring
+                            # dark inside strips along both proposed sides.
+                            if min(dark[y1:y2, x1:x1+span].mean(),
+                                   dark[y1:y2, x2-span:x2].mean()) < .80:
+                                continue
+                        # Top can be hidden by the view-options overlay. Bottom
+                        # and sides must be strongly supported along their spans.
+                        top = mask[y0:y1, x0:x3].any(axis=0).mean()
+                        bottom = mask[y2:y3, x0:x3].any(axis=0).mean()
+                        left = mask[y0:y3, x0:x1].any(axis=1).mean()
+                        right = mask[y0:y3, x2:x3].any(axis=1).mean()
+                        if top >= .70 and min(bottom, left, right) >= .84:
+                            frames.append(ShareFrame((x0,y0,x3,y3), (x1,y1,x2,y2)))
+        return frames
+
+    # Preserve the established profile first; only use the side-local
+    # fallback when the global projection cannot recover a rectangle.
+    return rectangles(False) or rectangles(True)
 
 
 def banner_on_frame(banner: Box, frame: ShareFrame, image_height: int) -> bool:
@@ -154,7 +186,7 @@ def banner_on_frame(banner: Box, frame: ShareFrame, image_height: int) -> bool:
             and y1 > t and abs((x0+x1)/2-(l+r)/2) <= .16*(r-l))
 
 
-def frame_banners(image: Image.Image, frame: ShareFrame) -> list[Box]:
+def frame_banners(image: Image.Image, frame: ShareFrame, min_green_red: int = 65) -> list[Box]:
     """Find a label immediately below the green top edge if the old mask failed.
 
     Excluding the thin top band prevents a long frame line from merging into
@@ -164,7 +196,7 @@ def frame_banners(image: Image.Image, frame: ShareFrame) -> list[Box]:
     l,t,r,_ = frame.inner
     a = np.asarray(image.crop((l,t,r,min(h,t+round(.065*h)))).convert('RGB'), dtype=np.int16)
     red, green, blue = a.transpose(2,0,1)
-    m = (green >= 140) & (green-red >= 65) & (green-blue >= 50)
+    m = (green >= 140) & (green-red >= min_green_red) & (green-blue >= 50)
     candidates = []
     for y0,y1 in runs(np.flatnonzero(m.sum(axis=1) >= .055*w)):
         height = y1-y0
@@ -181,6 +213,8 @@ def frame_banners(image: Image.Image, frame: ShareFrame) -> list[Box]:
                 box = (l+x0,t+y0,l+x1,t+y1)
                 if banner_on_frame(box,frame,h):
                     candidates.append(box)
+    if not candidates and min_green_red == 65:
+        return frame_banners(image, frame, min_green_red=90)
     return candidates[:12]
 
 
@@ -321,6 +355,11 @@ def geometry(image: Image.Image, banner: Box) -> Proposal:
 def propose(image: Image.Image, full_ocr: str, ocr: Callable[[Image.Image, Box], str]) -> Proposal:
     candidates = green_banners(image)
     frames = green_share_frames(image)
+    # Stronger green dominance separates the vivid Zoom label from a
+    # green/lime slide background that merged the original projection.
+    # This is only a candidate: geometry and local OCR still gate it.
+    if not candidates:
+        candidates = green_banners(image, min_green_red=90)
     # Prefer the explicit share rectangle to incidental contrast transitions.
     # Only use a rectangle which actually meets a locally recognized banner.
     if frames:
@@ -329,8 +368,18 @@ def propose(image: Image.Image, full_ocr: str, ocr: Callable[[Image.Image, Box],
         for frame in frames:
             if not any(f == frame for f, _ in anchored):
                 anchored.extend((frame, box) for box in frame_banners(image, frame))
+        excluded = set(anchored)
         confirmed = [(frame, box) for frame, box in anchored
                      if banner_phrase(ocr(image, box))]
+        if not confirmed:
+            # Even a geometrically plausible full-height label can include
+            # the thin green frame line, which disrupts OCR on compressed
+            # recordings. Retry the label within the rectangle, not arbitrary
+            # full-frame text.
+            local = [(frame, box) for frame in frames for box in frame_banners(image, frame)
+                     if (frame, box) not in excluded]
+            confirmed = [(frame, box) for frame, box in local
+                         if banner_phrase(ocr(image, box))]
         if len(confirmed) == 1:
             frame, box = confirmed[0]
             return bordered_geometry(image, box, frame)

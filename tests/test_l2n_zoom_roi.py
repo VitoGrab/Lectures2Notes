@@ -109,6 +109,73 @@ def bordered_share(shift=0, kind="letterbox", banner=True):
     return im
 
 
+def green_slide(color, bordered=True, banner=True):
+    """Solid green slide backgrounds that merge the global color projections."""
+    im = bordered_share(banner=False) if bordered else presentation(banner=False)
+    d = ImageDraw.Draw(im)
+    if bordered:
+        d.rectangle((240,153,759,556), fill=color)
+        d.rectangle((280,270,700,277), fill="#333333")
+        if banner:
+            d.rectangle((420,150,559,165), fill="#25d950")
+            d.rectangle((560,150,620,165), fill="#303030")
+    else:
+        d.rectangle((200,160,749,544), fill=color)
+        d.rectangle((280,270,700,277), fill="#333333")
+        if banner:
+            d.rectangle((400,158,549,171), fill="#25d950")
+            d.rectangle((550,158,605,171), fill="#303030")
+    return im
+
+
+class GreenBackgroundTests(unittest.TestCase):
+    def test_green_letterbox_and_unbordered(self):
+        for color in ("#98dd56", "#cfff9e"):
+            for bordered in (True, False):
+                with self.subTest(color=color, bordered=bordered):
+                    im = green_slide(color, bordered)
+                    # Confirm only the expected local label, never artwork.
+                    expected_banner = (420,150,560,166) if bordered else (400,158,550,172)
+                    p = propose(im, "", lambda _, box: "Oglądasz ekran Test"
+                                if box == expected_banner else "unrelated")
+                    self.assertEqual(p.status, "presentation")
+                    self.assertEqual(p.crop_box, (240,168,760,555) if bordered else (200,174,750,545))
+                    self.assertEqual(p.shared_area_box, (140,150,861,560) if bordered else None)
+                    self.assertTrue(p.review_required)
+
+    def test_compressed_green_background(self):
+        for color in ("#98dd56", "#cfff9e"):
+            with self.subTest(color=color):
+                im = green_slide(color).resize((1500,900), Image.Resampling.BICUBIC)
+                buf = io.BytesIO()
+                im.save(buf, format="JPEG", quality=75)
+                p = propose(Image.open(io.BytesIO(buf.getvalue())), "", lambda *_: "Oglądasz ekran Test")
+                self.assertEqual(p.status, "presentation")
+                for actual, expected in zip(p.crop_box, (360,252,1140,832)):
+                    self.assertLessEqual(abs(actual-expected), 6)
+
+    def test_green_artwork_without_label_does_not_confirm(self):
+        for bordered in (True, False):
+            im = green_slide("#98dd56", bordered, banner=False)
+            p = propose(im, "Oglądasz ekran elsewhere", lambda *_: "Oglądasz ekran Test")
+            self.assertEqual(p.status, "unknown")
+            self.assertIsNone(p.crop_box)
+        # Even if the shape looks like a label, require local OCR.
+        p = propose(green_slide("#98dd56"), "Oglądasz ekran elsewhere", lambda *_: "unrelated")
+        self.assertEqual(p.status, "unknown")
+
+    def test_retry_banner_excluding_frame_line(self):
+        im = green_slide("#98dd56")
+        boxes = []
+        def ocr(_, box):
+            boxes.append(box)
+            return "Oglądasz ekran Test" if box[1] >= 153 else "unrelated"
+        p = propose(im, "", ocr)
+        self.assertEqual(p.status, "presentation")
+        self.assertGreaterEqual(len(boxes), 2)
+        self.assertEqual(p.crop_box, (240,168,760,555))
+
+
 class BorderedGeometryTests(unittest.TestCase):
     def propose(self, im):
         return propose(im, "", lambda *_: "Oglądasz ekran Test")

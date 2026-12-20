@@ -407,7 +407,11 @@ engine. It finalizes a **new** sibling, copies available ASR artifacts
 unchanged and leaves the prior package intact. Changed previously accepted
 crops are queued for re-review with their prior decision preserved in the
 comment. No media extraction or ASR is required. The operation cannot recover
-a slide absent from the original extraction.
+a slide absent from the original extraction. A recovered frame previously
+marked only `discard / ROI: no crop` becomes `pending`, without overriding
+an explicit human decision. The v4 Zoom profile fixes green-background
+letterboxed crops while retaining the legacy borderless profile. See the
+2026-12-20 regression in `Automated_roi.md`.
 
 Tests (synthetic artifacts and mocked inference/SMB integration):
 
