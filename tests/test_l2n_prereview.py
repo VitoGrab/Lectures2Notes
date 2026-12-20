@@ -65,3 +65,68 @@ class PreReviewTests(unittest.TestCase):
         a = Image.new("RGB", (480, 360), "white")
         self.fixture([a, a], ["10 mg", "20 mg"])
         self.assertEqual([r[1] for r in proposals(self.root, "off")], ["keep", "keep"])
+
+
+    def test_return_with_controls_and_noisy_ocr(self):
+        a = Image.new("RGB", (480, 360), "#224466")
+        draw = ImageDraw.Draw(a)
+        draw.text((40, 35), "Clinical example with important findings", fill="white")
+        draw.rectangle((100, 120, 330, 260), fill="#a97363")
+        b = a.copy()
+        draw = ImageDraw.Draw(b)
+        for x in range(10, 52, 12):
+            draw.ellipse((x, 345, x+7, 352), outline="white")
+        names = self.fixture([a, b], [
+            "Clinical example with important findings 60666",
+            "Clinical example with important findings OTOGIO",
+        ])
+        rows = proposals(self.root, "off")
+        self.assertEqual([r[1] for r in rows], ["duplicate", "keep"])
+        self.assertIn(names[1], rows[0][2])
+        self.assertRegex(rows[0][2], r"visual [0-9.]+%")
+
+    def test_small_changed_body_and_footer_not_duplicates(self):
+        for y in (110, 340):
+            with self.subTest(y=y), tempfile.TemporaryDirectory() as directory:
+                self.root = Path(directory)
+                (self.root / "slides").mkdir()
+                a = Image.new("RGB", (480, 360), "white")
+                ImageDraw.Draw(a).text((40, 40), "Same layout", fill="black")
+                b = a.copy()
+                # Small but significant central detail: OCR may miss it.
+                ImageDraw.Draw(b).rectangle((220, y, 229, y+7), fill="black")
+                self.fixture([a, b], ["", ""])
+                rows = proposals(self.root, "off")
+                self.assertEqual([r[1] for r in rows], ["keep", "keep"])
+                self.assertIn("similar (visual only)", rows[0][2])
+
+    def test_clinical_photo_reveal_is_only_suggestion(self):
+        a = Image.new("RGB", (480, 360), "#224466")
+        ImageDraw.Draw(a).text((40, 40), "Clinical photographs", fill="white")
+        b = a.copy()
+        ImageDraw.Draw(b).rectangle((90, 100, 240, 240), fill="#a97363")
+        names = self.fixture([a, b], ["Clinical photographs", "Clinical photographs"])
+        rows = proposals(self.root, "off")
+        self.assertEqual([r[1] for r in rows], ["keep", "keep"])
+        self.assertIn(names[1], rows[0][2])
+        self.assertIn("similar (visual only)", rows[0][2])
+
+    def test_versioned_alternate_preserves_other_reviews(self):
+        a = Image.new("RGB", (480, 360), "white")
+        self.fixture([a,a], ["", ""])
+        review = self.root / "slides/review.tsv"
+        before = review.read_bytes()
+        previous = self.root / "slides/review.auto.tsv"
+        previous.write_text("existing version")
+        output = run(self.root, "off", False, "review.auto-v2.tsv")
+        self.assertEqual(output.name, "review.auto-v2.tsv")
+        self.assertEqual(previous.read_text(), "existing version")
+        self.assertEqual(review.read_bytes(), before)
+        with self.assertRaises(ValueError):
+            run(self.root, "off", False, "review.tsv")
+        with self.assertRaises(ValueError):
+            run(self.root, "off", False, "../review.auto-v2.tsv")
+        output.write_text("human edit")
+        with self.assertRaises(ValueError):
+            run(self.root, "off", False, output.name)
+        self.assertEqual(output.read_text(), "human edit")

@@ -37,7 +37,8 @@ elif script == "crop_zoom_slides.py":
 elif script == "prereview_slides.py":
     root = Path(args[0])
     review = root / "slides/review.tsv"
-    dest = review if "--apply" in args else root / "slides/review.auto.tsv"
+    name = args[args.index("--output-name")+1] if "--output-name" in args else "review.auto.tsv"
+    dest = review if "--apply" in args else root / "slides" / name
     dest.write_text(review.read_text().replace("pending", "keep"))
 elif script == "chunked_transcribe.py":
     if Path(args[0]).suffix == ".mkv":
@@ -284,6 +285,14 @@ class ProcessTests(unittest.TestCase):
                              env=self.env, capture_output=True, text=True, timeout=30)
         self.assertNotEqual(run.returncode, 0)
         self.assertEqual(alternate.read_text(), "manual alternative")
+        run = subprocess.run(["bash", str(self.repo / "prereview-slides.sh"),
+                              "--output-name", "review.auto-v2.tsv", DATE],
+                             env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(run.returncode, 0, run.stdout+run.stderr)
+        self.assertTrue((remote / "slides/review.auto-v2.tsv").exists())
+        self.assertEqual(alternate.read_text(), "manual alternative")
+        self.assertEqual((remote / "slides/review.tsv").read_text(), "human review")
+
 
     def existing_full_frame_job(self):
         from test_l2n_lecture_export import fixture

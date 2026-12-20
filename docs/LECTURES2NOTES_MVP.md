@@ -250,17 +250,43 @@ remains unchanged; the NAS is a private review queue.
 
 After visual finalization, `scripts/prereview_slides.py OUT --apply`
 compares every canonical candidate pair, including nonadjacent repetitions.
-It uses normalized RGB pixel differences (global and local tiles), aspect
-ratio, and reliable OCR token agreement/containment when available. Strong
-visual evidence is required for textless slides; different clinical images
-and readable text changes should remain separate. Conservative complete-link
-groups prevent a chain of weak similarities from collapsing distinct slides.
-The latest member is proposed as `keep`, earlier ones as `duplicate` with
-a reference to that filename. Progressive text reveal is accepted only when
-the later image appears to retain the earlier evidence. Ambiguous changes
-remain separate; all originals, crops, OCR and timeline occurrences remain.
-Existing explicit local human decisions are preserved. Thresholds are
+Version `auto-v2` uses normalized RGB pixel differences at two resolutions
+(192x144 and 384x288), global and local tile checks, and aspect ratio.
+Near-identical images may match despite small brightness, resampling, cursor,
+player-control or OCR differences. Detailed checks protect localized changes
+and the central footer; contradictory OCR quantities with matching units block
+merging. Compatible OCR remains useful for text and progressive text reveal.
+Strong visual evidence is required for textless slides; different clinical
+photographs, including newly revealed photos, should remain separate.
+Conservative complete-link groups prevent a chain of weak similarities from
+collapsing distinct slides. The latest member is proposed as `keep`, earlier
+ones as `duplicate` with a reference to that filename. Progressive text reveal
+is accepted only when the later image appears to retain the earlier evidence.
+
+Duplicate comments include the visual similarity to their representative.
+For each kept group, the comment lists up to three other kept representatives
+with at least 75% visual similarity (highest scores first). The percentage is
+the share of coarse RGB pixels whose maximum channel difference is at most
+25/255; it is **not** confidence, OCR agreement, or evidence of equivalent
+clinical content. A visually similar slide can have different images or text.
+In particular, animations and common slide templates can score highly without
+being duplicates. All originals, crops, OCR and timeline occurrences remain;
+existing explicit local human decisions are preserved. Thresholds are
 heuristics, not a medical-image equivalence test or a substitute for review.
+
+Regression benchmarks (private study-source images are not stored in this
+repository):
+
+- Pathophysiology, 2026-11-17: 11 occurrences -> 5 keep, 1 duplicate, 5 discard
+  (same result as v1; resampled clinical-slide return 1013 -> 1031).
+- Dermatology, 2025-11-04, study repo commit `314fc96664dc4105e1a525aa2dffa8bb9f4677b7`:
+  90 occurrences -> 64 keep, 13 duplicate, 13 discard, vs. v1 74/3/13.
+  All 13 pairs agreed with the prior review or the user's additional
+  confirmations, allowing a different representative within the same group.
+  The complex image reveal ending in 0947 remains a manual-review candidate
+  (0917: 80.3% visual similarity), not a merged animation group.
+  Benchmark read only retained crops and verified their hashes; local WORK
+  still requires the retained originals for normal validation.
 
 For already processed WORK packages, without touching `review.tsv`:
 
@@ -269,11 +295,15 @@ For already processed WORK packages, without touching `review.tsv`:
 
 The helper compares local and NAS source/visual metadata and sends only
 `slides/review.auto.tsv`, with no overwrite of a different existing
-alternate file. It accepts unified or full-frame packages; finalize old
-split ROI packages first. Use `--nas-unified` if the NAS review copy has
+alternate file. Use a fresh alternate filename to preserve a previous
+automatic review (including its human edits):
+
+    ./prereview-slides.sh --output-name review.auto-v2.tsv --all
+
+It accepts unified or full-frame packages; finalize old split ROI packages first. Use `--nas-unified` if the NAS review copy has
 the DATE-unified suffix. The local-only equivalent is:
 
-    .venv/bin/python scripts/prereview_slides.py "$OUT"
+    .venv/bin/python scripts/prereview_slides.py "$OUT" --output-name review.auto-v2.tsv
 
 Use `--roi-mode off` for explicitly full-frame packages. The alternate
 table is a fresh proposal, independent of prior human decisions; review
