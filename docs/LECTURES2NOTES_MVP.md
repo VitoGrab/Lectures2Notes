@@ -197,12 +197,12 @@ re-exported by the runner; use the standalone crop stage and
 
 Video stages: extraction (legacy hash ROI), full-frame OCR, optional Zoom
 ROI crop and fresh OCR, local visual finalization (including the review
-queue), chunked ASR, ASR audit, ASR review flags, NAS publication, local
-input cleanup. Audio-only files
+queue), global slide pre-review, early NAS slide publication, chunked ASR,
+ASR audit, ASR review flags, ASR-only NAS publication, local input cleanup. Audio-only files
 skip all visual stages. The default `ROI_MODE=zoom` uses the experimental
 representative-frame crop; `ROI_MODE=off` explicitly prepares full-frame
 images instead (review for meeting UI and personal data before further
-sharing). No automatic slide approval or deduplication is performed.
+sharing). Automatic duplicate labels are suggestions only, not approval.
 The runner accepts a valid already-published ROI result after a crash,
 but verifies its source/crop hashes rather than silently reusing stale
 or manually changed images. If validation fails, inspect the existing
@@ -214,6 +214,7 @@ its hashes and finalizes WORK before ASR. The private NAS review copy
 uses the very same filenames, IDs, JSON and review table:
 
     DATE/
+      slides-ready.json             (NAS-only visual publication marker)
       source.txt
       transcript.json
       transcript.txt
@@ -245,6 +246,40 @@ table and collects audio. A human must review crop proposals and recover
 any essential missing image before sharing. The report's `export_eligible=false`
 remains unchanged; the NAS is a private review queue.
 
+### Global pre-review
+
+After visual finalization, `scripts/prereview_slides.py OUT --apply`
+compares every canonical candidate pair, including nonadjacent repetitions.
+It uses normalized RGB pixel differences (global and local tiles), aspect
+ratio, and reliable OCR token agreement/containment when available. Strong
+visual evidence is required for textless slides; different clinical images
+and readable text changes should remain separate. Conservative complete-link
+groups prevent a chain of weak similarities from collapsing distinct slides.
+The latest member is proposed as `keep`, earlier ones as `duplicate` with
+a reference to that filename. Progressive text reveal is accepted only when
+the later image appears to retain the earlier evidence. Ambiguous changes
+remain separate; all originals, crops, OCR and timeline occurrences remain.
+Existing explicit local human decisions are preserved. Thresholds are
+heuristics, not a medical-image equivalence test or a substitute for review.
+
+For already processed WORK packages, without touching `review.tsv`:
+
+    ./prereview-slides.sh 2025-10-07 2025-10-14
+    ./prereview-slides.sh --all
+
+The helper compares local and NAS source/visual metadata and sends only
+`slides/review.auto.tsv`, with no overwrite of a different existing
+alternate file. It accepts unified or full-frame packages; finalize old
+split ROI packages first. Use `--nas-unified` if the NAS review copy has
+the DATE-unified suffix. The local-only equivalent is:
+
+    .venv/bin/python scripts/prereview_slides.py "$OUT"
+
+Use `--roi-mode off` for explicitly full-frame packages. The alternate
+table is a fresh proposal, independent of prior human decisions; review
+and transfer the desired decisions into the authoritative `review.tsv`.
+
+
 Finalization stages the new layout using hard links to the existing JPEGs
 and metadata. It validates the originals, crops, timeline, OCR and review
 before publication, then removes the obsolete split directory and old
@@ -260,7 +295,8 @@ must remain private: study-repository ignore rules must exclude this suffix.
 A filename ignore does not approve any proposed crop or prevent personal
 information in overlapping overlays. The intended study workflow is:
 
-1. Run Lectures2Notes to completion; leave the generated TSV unchanged.
+1. Run Lectures2Notes; the NAS review queue is available before ASR starts.
+   Leave the generated WORK TSV unchanged and allow ASR to finish.
 2. Move/copy the completed `WORK/DATE/` directory into the appropriate
    subject under the study repository (on the LXC, normally
    `/srv/lectures2notes/output`). The study repo ignores originals and
@@ -277,16 +313,20 @@ information in overlapping overlays. The intended study workflow is:
 The NAS is a review copy, not the upstream source of the study repository.
 The runner does not commit, push or import human edits automatically. The NAS
 must permit creating/renaming directories and editing review files.
-The runner uploads into a unique `l2n-upload-*` sibling, applies the
-existing SYSTEM-attribute workaround to the exported slide files,
-then renames the upload into DATE **without** the overwrite flag.
-An existing date directory is never deliberately replaced. A failed
-upload/rename leaves the local source and any remote partial directory
-for inspection; the runner does not delete remote directories. If a
-network failure occurs after server-side rename but before the local
-completion marker, verify the existing NAS bundle manually before
-resolving the job; subsequent attempts will refuse to replace it.
-Only a reported successful publication triggers local-source cleanup.
+For video, the runner first uploads slide artifacts and `slides-ready.json`
+to a unique temporary NAS sibling and applies the SYSTEM-attribute workaround.
+It renames that sibling into DATE without overwrite; the marker identifies
+the immutable visual artifacts, deliberately excluding the editable TSV.
+The expensive ASR stage starts only after this publication succeeds. After
+ASR, a separate allowlisted archive is staged and only transcript and audit
+artifacts are moved into DATE. Existing byte-identical ASR files can be
+reused on retry; different ones fail closed. No visual or review file is
+uploaded in the second phase. Audio-only jobs still use the original
+single-bundle publication. Legacy remote date directories without the marker
+are not replaced; inspect them manually and use the retrospective helper
+for already completed jobs. Failed temporary NAS upload directories can be
+left for inspection. Only successful final publication triggers local-source
+cleanup.
 No live NAS image checksum verification is performed by the runner; keep the
 local work evidence. Review all study images for privacy and completeness;
 never add the uncropped originals or full-frame OCR to the study repository.

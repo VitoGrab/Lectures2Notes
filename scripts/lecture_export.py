@@ -465,6 +465,37 @@ def build_archive(root: Path, archive: Path, media_type: str, roi_mode: str,
         write_archive(archive, dirs, files)
 
 
+def visual_publication(root: Path, roi_mode: str):
+    """Describe immutable visual artifacts, excluding human-editable review."""
+    root = root.resolve(strict=True)
+    if roi_mode == "zoom":
+        if not is_unified(root):
+            raise ValueError("Finalize WORK before publishing slides")
+        # No temporary report is necessary for an already unified package.
+        files = unified_members(root, root, True)
+    else:
+        files = visual_members(root, "off")
+    files.insert(0, (file_at(root, "source.txt"), "source.txt"))
+    manifest = {"schema": 1, "kind": "slides-ready", "sha256": {
+        name: sha(path) for path, name in files if name != "slides/review.tsv"}}
+    return files, json.dumps(manifest, sort_keys=True, indent=2) + "\n"
+
+
+def build_visual_archive(root: Path, archive: Path, roi_mode: str):
+    files, manifest = visual_publication(root, roi_mode)
+    with tempfile.TemporaryDirectory(prefix=".visual-", dir=archive.parent) as temp:
+        marker = Path(temp) / "slides-ready.json"
+        marker.write_text(manifest, encoding="utf-8")
+        write_archive(archive, ["slides"], files + [(marker, marker.name)])
+
+
+def build_asr_archive(root: Path, archive: Path):
+    root = root.resolve(strict=True)
+    names = ("transcript.json", "transcript.txt", "asr_suspects.json",
+             *("asr_audit/" + name for name in AUDIT_FILES))
+    write_archive(archive, ["asr_audit"], [(file_at(root, n), n) for n in names])
+
+
 def build_roi_archive(root: Path, archive: Path) -> None:
     """Archive only unified visual files, without requiring ASR artifacts."""
     with tempfile.TemporaryDirectory(prefix=".review-", dir=archive.parent) as temp:
@@ -515,7 +546,7 @@ def write_archive(archive: Path, dirs, files) -> None:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("verify-roi", "review", "archive", "roi-archive", "unify", "finalize", "recrop"))
+    parser.add_argument("action", choices=("verify-roi", "review", "archive", "roi-archive", "unify", "finalize", "recrop", "visual-archive", "visual-manifest", "asr-archive"))
     parser.add_argument("out_dir", type=Path)
     parser.add_argument("--roi-mode", choices=("zoom", "off"), default="zoom")
     parser.add_argument("--media-type", choices=("audio", "video"), default="video")
@@ -540,6 +571,8 @@ def main():
             if args.destination is None:
                 parser.error("--destination is required")
             recrop_directory(args.out_dir, args.destination, args.languages, args.psm, args.ocr_threads)
+        elif args.action == "visual-manifest":
+            print(visual_publication(args.out_dir, args.roi_mode)[1], end="")
         elif args.action == "unify":
             if args.destination is None:
                 parser.error("--destination is required")
@@ -547,7 +580,11 @@ def main():
         else:
             if args.archive is None:
                 parser.error("--archive is required")
-            if args.action == "roi-archive":
+            if args.action == "visual-archive":
+                build_visual_archive(args.out_dir, args.archive, args.roi_mode)
+            elif args.action == "asr-archive":
+                build_asr_archive(args.out_dir, args.archive)
+            elif args.action == "roi-archive":
                 build_roi_archive(args.out_dir, args.archive)
             else:
                 build_archive(args.out_dir, args.archive, args.media_type, args.roi_mode,

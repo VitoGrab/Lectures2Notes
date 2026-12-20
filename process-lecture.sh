@@ -249,6 +249,97 @@ run_roi() {
     "$PYTHON" scripts/lecture_export.py verify-roi "$OUT"
 }
 
+# The immutable manifest identifies the visual bundle. review.tsv is
+# deliberately excluded: it belongs to the reviewer after publication.
+publish_slides() (
+    set -Eeuo pipefail
+    local tmp archive remote_stage file
+    tmp=$(mktemp -d "$SCRATCH_DIR/l2n-slides-$DATE-XXXXXX")
+    trap 'rm -rf -- "$tmp"' EXIT
+    archive="$tmp/visual.tar"
+    touch "$archive"
+    "$PYTHON" scripts/lecture_export.py visual-manifest "$OUT" --roi-mode "$ROI_MODE" > "$tmp/local.json"
+    if smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT\\$DATE" \
+        -c "get \"slides-ready.json\" \"$tmp/remote.json\"" >/dev/null 2>&1; then
+        cmp -s "$tmp/local.json" "$tmp/remote.json" || fail "NAS visual bundle differs"
+        echo "[INFO] Slides already published; preserving remote review"
+        exit 0
+    fi
+    "$PYTHON" scripts/lecture_export.py visual-archive "$OUT" --roi-mode "$ROI_MODE" --archive "$archive"
+    remote_stage="l2n-slides-upload-$DATE-${tmp##*-}"
+    smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT" -c "mkdir \"$remote_stage\""
+    smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT\\$remote_stage" -Tx "$archive"
+    local members
+    members=$(tar -tf "$archive")
+    while IFS= read -r file; do
+        [[ "$file" =~ ^slides/(frame_[0-9]+(-uncrop)?\.jpg|timestamps\.json|review\.tsv)$ ]] || continue
+        smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT\\$remote_stage\\slides" \
+            -c "setmode \"${file##*/}\" -s"
+    done <<< "$members"
+    smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT" -c "rename \"$remote_stage\" \"$DATE\""
+    echo "[INFO] Slides and review.tsv ready for human review on NAS"
+)
+
+export_asr_after_slides() (
+    set -Eeuo pipefail
+    local tmp archive remote_stage item rel
+    tmp=$(mktemp -d "$SCRATCH_DIR/l2n-asr-$DATE-XXXXXX")
+    trap 'rm -rf -- "$tmp"' EXIT
+    "$PYTHON" scripts/lecture_export.py visual-manifest "$OUT" --roi-mode "$ROI_MODE" > "$tmp/local.json"
+    smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT\\$DATE" \
+        -c "get \"slides-ready.json\" \"$tmp/remote.json\""
+    cmp -s "$tmp/local.json" "$tmp/remote.json" || fail "NAS visual bundle differs"
+    archive="$tmp/asr.tar"
+    touch "$archive"
+    "$PYTHON" scripts/lecture_export.py asr-archive "$OUT" --archive "$archive"
+    remote_stage="l2n-asr-upload-$DATE-${tmp##*-}"
+    smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT" -c "mkdir \"$remote_stage\""
+    smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT\\$remote_stage" -Tx "$archive"
+    # Publish ASR-only artifacts without overwriting existing files. A retry
+    # accepts identical artifacts; an incompatible existing file fails closed.
+    local -a existing=()
+    for item in transcript.json transcript.txt asr_suspects.json asr_audit; do
+        if [[ "$item" == asr_audit ]]; then
+            if smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT\\$DATE" -c 'cd "asr_audit"' >/dev/null 2>&1; then
+                local members
+                members=$(tar -tf "$archive")
+                while IFS= read -r rel; do
+                    [[ "$rel" == asr_audit/* ]] || continue
+                    smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT\\$DATE\\asr_audit" \
+                        -c "get \"${rel##*/}\" \"$tmp/check\""
+                    cmp -s "$OUT/$rel" "$tmp/check" || fail "Existing NAS ASR artifact differs: $rel"
+                done <<< "$members"
+                existing+=("$item")
+                continue
+            fi
+        elif smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT\\$DATE" \
+            -c "get \"$item\" \"$tmp/check\"" >/dev/null 2>&1; then
+            cmp -s "$OUT/$item" "$tmp/check" || fail "Existing NAS ASR artifact differs: $item"
+            existing+=("$item")
+            continue
+        fi
+        smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT" \
+            -c "rename \"$remote_stage\\$item\" \"$DATE\\$item\""
+    done
+    # Remove only our own redundant staged files from an interrupted retry.
+    for item in "${existing[@]}"; do
+        if [[ "$item" == asr_audit ]]; then
+            local members
+            members=$(tar -tf "$archive")
+            while IFS= read -r rel; do
+                [[ "$rel" == asr_audit/* ]] || continue
+                smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT\\$remote_stage\\asr_audit" \
+                    -c "del \"${rel##*/}\""
+            done <<< "$members"
+            smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT\\$remote_stage" -c 'rmdir "asr_audit"'
+        else
+            smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT\\$remote_stage" -c "del \"$item\""
+        fi
+    done
+    smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT" -c "rmdir \"$remote_stage\""
+    echo "[INFO] ASR export finished; NAS slides and review unchanged"
+)
+
 export_to_nas() (
     set -Eeuo pipefail
     ARCHIVE=$(mktemp "$SCRATCH_DIR/.export-${DATE}-XXXXXX.tar")
@@ -307,13 +398,19 @@ if [[ ! -f "$STATUS/export.done" ]]; then
         else
             run_stage prepare_review "$PYTHON" scripts/lecture_export.py review "$OUT" --roi-mode off
         fi
+        run_stage prereview "$PYTHON" scripts/prereview_slides.py "$OUT" --roi-mode "$ROI_MODE" --apply
+        run_stage publish_slides publish_slides
     fi
 
     run_stage asr "$PYTHON" scripts/chunked_transcribe.py "$LOCAL" \
         --output-dir "$OUT" --scratch-dir "$SCRATCH_DIR"
     run_stage audit "$PYTHON" scripts/audit_asr.py "$OUT"
     run_stage review "$PYTHON" scripts/flag_asr_review.py --dir "$OUT"
-    run_stage export export_to_nas
+    if [[ "$TYPE" == video ]]; then
+        run_stage export export_asr_after_slides
+    else
+        run_stage export export_to_nas
+    fi
 fi
 
 run_stage cleanup rm -f -- "$LOCAL"

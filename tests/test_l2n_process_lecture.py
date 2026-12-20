@@ -34,7 +34,17 @@ if script == "extract_slides.py":
 elif script == "crop_zoom_slides.py":
     root = Path(args[0])
     (root / "mock_roi").rename(root / "slide_roi")
+elif script == "prereview_slides.py":
+    root = Path(args[0])
+    review = root / "slides/review.tsv"
+    dest = review if "--apply" in args else root / "slides/review.auto.tsv"
+    dest.write_text(review.read_text().replace("pending", "keep"))
 elif script == "chunked_transcribe.py":
+    if Path(args[0]).suffix == ".mkv":
+        root = Path(args[args.index("--output-dir")+1])
+        remote = Path(os.environ["L2N_NAS"]) / "outgoing" / root.name
+        assert (remote / "slides/review.tsv").is_file(), "Slides must precede ASR"
+        assert not (remote / "transcript.json").exists(), "ASR must not have been published early"
     if Path(args[0]).name == os.environ.get("L2N_FAIL_ASR_MEDIA"):
         sys.exit(int(os.environ.get("L2N_FAIL_ASR_CODE", "42")))
     root = Path(args[args.index("--output-dir")+1])
@@ -55,6 +65,8 @@ if "-Tx" in args:
     if os.environ.get("L2N_FAIL_UPLOAD") == "1":
         sys.exit(5)
     with tarfile.open(args[args.index("-Tx")+1]) as tar:
+        if os.environ.get("L2N_FAIL_ASR_UPLOAD") == "1" and "transcript.json" in tar.getnames():
+            sys.exit(5)
         tar.extractall(directory)
     sys.exit(0)
 cmd = shlex.split(args[args.index("-c")+1])
@@ -65,10 +77,18 @@ elif cmd[0] == "cd":
 elif cmd[0] == "mkdir":
     (directory / cmd[1]).mkdir()
 elif cmd[0] == "rename":
-    target = directory / cmd[2]
+    target = directory / cmd[2].replace("\\", "/")
     if target.exists():
         sys.exit(6)
-    (directory / cmd[1]).rename(target)
+    if os.environ.get("L2N_FAIL_ASR_RENAME") == target.name:
+        sys.exit(7)
+    (directory / cmd[1].replace("\\", "/")).rename(target)
+elif cmd[0] == "put":
+    shutil.copyfile(cmd[1], directory / cmd[2])
+elif cmd[0] == "del":
+    (directory / cmd[1]).unlink()
+elif cmd[0] == "rmdir":
+    (directory / cmd[1]).rmdir()
 elif cmd[0] == "setmode":
     assert (directory / cmd[1]).is_file()
 else:
@@ -86,6 +106,7 @@ class ProcessTests(unittest.TestCase):
         (self.repo / "scripts").mkdir()
         shutil.copyfile(REPO / "process-lecture.sh", self.repo / "process-lecture.sh")
         shutil.copyfile(REPO / "publish-slide-roi.sh", self.repo / "publish-slide-roi.sh")
+        shutil.copyfile(REPO / "prereview-slides.sh", self.repo / "prereview-slides.sh")
         shutil.copyfile(REPO / "scripts/lecture_export.py", self.repo / "scripts/lecture_export.py")
         self.base = self.root / "data"
         self.nas = self.root / "nas"
@@ -138,7 +159,10 @@ class ProcessTests(unittest.TestCase):
                         run.stdout.index(f"[BATCH 3/3] {last}"))
         self.assertTrue((self.nas / "outgoing" / "2026-01-02").exists())
         self.assertTrue((self.nas / "outgoing" / "2026-01-04").exists())
-        self.assertFalse((self.nas / "outgoing" / "2026-01-03").exists())
+        remote = self.nas / "outgoing" / "2026-01-03"
+        self.assertTrue((remote / "slides/review.tsv").is_file())
+        self.assertFalse((remote / "transcript.json").exists())
+        (remote / "slides/review.tsv").write_text("human edit during ASR failure")
         self.assertTrue((self.base / "input" / failing).exists())
         status = self.base / "work" / "2026-01-03" / "status"
         self.assertIn("asr | Exit: 42", (status / "error").read_text())
@@ -148,6 +172,8 @@ class ProcessTests(unittest.TestCase):
         self.assertIn("[BATCH SUMMARY] 3 succeeded, 0 failed, 0 not run (3 total)", rerun.stdout)
         self.assertTrue((status / "completed.done").exists())
         self.assertEqual(self.trace.read_text().count("chunked_transcribe.py"), 4)
+        self.assertEqual((remote / "slides/review.tsv").read_text(), "human edit during ASR failure")
+        self.assertTrue((remote / "transcript.json").exists())
 
     def test_batch_list_accepts_windows_text_and_literal_filenames(self):
         first = self.add_media("Wykład z dermatologii 2026-01-03.m4a")
@@ -206,11 +232,9 @@ class ProcessTests(unittest.TestCase):
         report = work / "slides/review.tsv"
         report.write_text("filename\tstatus\tcomment\nframe_0001.jpg\trejected\tclosing\nframe_0002.jpg\tdiscard\n")
         stages = self.trace.read_text().splitlines()
-        for a, b in zip(("extract_slides.py", "quick_ocr.py", "crop_zoom_slides.py",
-                         "chunked_transcribe.py", "audit_asr.py"),
-                        ("quick_ocr.py", "crop_zoom_slides.py", "chunked_transcribe.py",
-                         "audit_asr.py", "flag_asr_review.py")):
-            self.assertLess(stages.index(a), stages.index(b))
+        order = ["extract_slides.py", "quick_ocr.py", "crop_zoom_slides.py", "prereview_slides.py"]
+        self.assertEqual(sorted(stages.index(a) for a in order), [stages.index(a) for a in order])
+        self.assertNotIn("chunked_transcribe.py", stages)
         run = self.run_job()
         self.assertEqual(run.returncode, 0, run.stdout+run.stderr)
         self.assertEqual(self.trace.read_text().count("chunked_transcribe.py"), 1)
@@ -229,6 +253,37 @@ class ProcessTests(unittest.TestCase):
         (remote / "slides/review.tsv").write_text("human edit")
         self.assertEqual(self.run_job().returncode, 0)
         self.assertEqual((remote / "slides/review.tsv").read_text(), "human edit")
+
+    def test_partial_asr_publication_retry_preserves_remote_review(self):
+        run = self.run_job(L2N_FAIL_ASR_RENAME="transcript.txt")
+        self.assertNotEqual(run.returncode, 0, run.stdout+run.stderr)
+        remote = self.nas / "outgoing" / DATE
+        self.assertTrue((remote / "transcript.json").exists())
+        self.assertFalse((remote / "transcript.txt").exists())
+        (remote / "slides/review.tsv").write_text("manual edit")
+        run = self.run_job()
+        self.assertEqual(run.returncode, 0, run.stdout+run.stderr)
+        self.assertEqual((remote / "slides/review.tsv").read_text(), "manual edit")
+        self.assertTrue((remote / "asr_audit/manifest.json").exists())
+        self.assertEqual(self.trace.read_text().count("chunked_transcribe.py"), 1)
+
+    def test_helper_publishes_only_alternate_review(self):
+        run = self.run_job()
+        self.assertEqual(run.returncode, 0, run.stdout+run.stderr)
+        remote = self.nas / "outgoing" / DATE
+        (remote / "slides/review.tsv").write_text("human review")
+        original = {p.relative_to(remote): p.read_bytes() for p in remote.rglob("*") if p.is_file()}
+        run = subprocess.run(["bash", str(self.repo / "prereview-slides.sh"), "--all"],
+                             env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(run.returncode, 0, run.stdout+run.stderr)
+        self.assertEqual(original, {p: (remote / p).read_bytes() for p in original})
+        alternate = remote / "slides/review.auto.tsv"
+        self.assertTrue(alternate.exists())
+        alternate.write_text("manual alternative")
+        run = subprocess.run(["bash", str(self.repo / "prereview-slides.sh"), DATE],
+                             env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertEqual(alternate.read_text(), "manual alternative")
 
     def existing_full_frame_job(self):
         from test_l2n_lecture_export import fixture
