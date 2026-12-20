@@ -250,12 +250,16 @@ remains unchanged; the NAS is a private review queue.
 
 After visual finalization, `scripts/prereview_slides.py OUT --apply`
 compares every canonical candidate pair, including nonadjacent repetitions.
-Version `auto-v2` uses normalized RGB pixel differences at two resolutions
+Version `auto-v3` uses normalized RGB pixel differences at two resolutions
 (192x144 and 384x288), global and local tile checks, and aspect ratio.
 Near-identical images may match despite small brightness, resampling, cursor,
 player-control or OCR differences. Detailed checks protect localized changes
 and the central footer; contradictory OCR quantities with matching units block
-merging. Compatible OCR remains useful for text and progressive text reveal.
+merging. For near-identical textless slides, a narrow native-resolution
+check can identify a relocated white arrow pointer: two matching small
+arrow shapes are required, with no additional strong changes elsewhere.
+This is not a general relaxation of the clinical-detail checks.
+Compatible OCR remains useful for text and progressive text reveal.
 Strong visual evidence is required for textless slides; different clinical
 photographs, including newly revealed photos, should remain separate.
 Conservative complete-link groups prevent a chain of weak similarities from
@@ -270,7 +274,15 @@ the share of coarse RGB pixels whose maximum channel difference is at most
 25/255; it is **not** confidence, OCR agreement, or evidence of equivalent
 clinical content. A visually similar slide can have different images or text.
 In particular, animations and common slide templates can score highly without
-being duplicates. All originals, crops, OCR and timeline occurrences remain;
+being duplicates. For kept groups below 75% coarse similarity, with at
+least one unreliable OCR result and no explicit quantity conflict, a second
+pass tests scale and translation of a textured image patch and checks RGB
+and edge agreement across the overlap. Up to three `similar (zoom/pan)`
+hints report the percentage of overlapping pixels within RGB tolerance 30
+and the coverage of each frame (own/other). These hints **never** merge
+groups or change a status. Flat images and extreme or nonuniform
+transformations may remain unmatched. All originals, crops, OCR and
+timeline occurrences remain;
 existing explicit local human decisions are preserved. Thresholds are
 heuristics, not a medical-image equivalence test or a substitute for review.
 
@@ -287,6 +299,12 @@ repository):
   (0917: 80.3% visual similarity), not a merged animation group.
   Benchmark read only retained crops and verified their hashes; local WORK
   still requires the retained originals for normal validation.
+  v3 preserves the same 90 statuses on this benchmark.
+- Additional image-only samples: seven zoom/pan views all retain `keep`
+  and receive aligned hints. Two near-identical views (2217 and 2222),
+  differing mainly by cursor motion, produce `duplicate` and `keep`
+  respectively, using empty OCR. Tests use supplied WebP samples
+  re-encoded as JPEG; the original recording and OCR were not re-run.
 
 For already processed WORK packages, without touching `review.tsv`:
 
@@ -298,12 +316,12 @@ The helper compares local and NAS source/visual metadata and sends only
 alternate file. Use a fresh alternate filename to preserve a previous
 automatic review (including its human edits):
 
-    ./prereview-slides.sh --output-name review.auto-v2.tsv --all
+    ./prereview-slides.sh --output-name review.auto-v3.tsv --all
 
 It accepts unified or full-frame packages; finalize old split ROI packages first. Use `--nas-unified` if the NAS review copy has
 the DATE-unified suffix. The local-only equivalent is:
 
-    .venv/bin/python scripts/prereview_slides.py "$OUT" --output-name review.auto-v2.tsv
+    .venv/bin/python scripts/prereview_slides.py "$OUT" --output-name review.auto-v3.tsv
 
 Use `--roi-mode off` for explicitly full-frame packages. The alternate
 table is a fresh proposal, independent of prior human decisions; review

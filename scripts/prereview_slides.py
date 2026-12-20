@@ -12,12 +12,14 @@ import tempfile
 import unicodedata
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
+
+from slide_registration import aligned_similarity, registration_feature
 
 from lecture_export import (AUTO_DISCARD, file_at, read_json, read_review,
                             verify_unified, is_unified, slide_files, write_review)
 
-VERSION = "auto-v2"
+VERSION = "auto-v3"
 SUGGESTION_MINIMUM = 75.0
 SUGGESTION_LIMIT = 3
 # Only a small lower strip may contain player controls. Never exclude it
@@ -51,6 +53,7 @@ class SlideFeature:
     reliable: bool
     numbers: set
     numeric_context: frozenset
+    path: Path
 
 
 @dataclass(frozen=True)
@@ -77,7 +80,7 @@ def feature(path, row):
         (m["value"].replace(",", "."), m["unit"].casefold())
         for m in NUMERIC_CONTEXT.finditer(unicodedata.normalize("NFKC", ocr.get("quick_text") or ""))
     ) if valid else frozenset()
-    return SlideFeature(ratio, rgb, detail, tokens, reliable(ocr, tokens), numbers, numeric_context)
+    return SlideFeature(ratio, rgb, detail, tokens, reliable(ocr, tokens), numbers, numeric_context, Path(path))
 
 
 def quantity_conflict(a, b):
@@ -88,6 +91,68 @@ def quantity_conflict(a, b):
             return True
     return False
 
+
+
+def moved_pointer(early, late):
+    """Recognize two tiny, relocated white arrow shapes at native resolution.
+
+    This is deliberately narrower than a general local-change tolerance:
+    clinical features or text changes must not be masked as cursor motion.
+    """
+    with Image.open(early.path) as first, Image.open(late.path) as second:
+        w, h = first.size
+        if first.size != second.size or w * h > 16_000_000:
+            return False
+        a = np.asarray(first.convert("RGB"), dtype=np.int16)
+        b = np.asarray(second.convert("RGB"), dtype=np.int16)
+    diff = np.abs(a-b).max(axis=2)
+    ref = Image.new("L", (24, 24))
+    ImageDraw.Draw(ref).polygon(
+        [(0,0),(0,18),(6,13),(12,23),(17,20),(11,12),(23,12)], fill=255)
+    reference = np.asarray(ref) > 0
+
+    def iou(x, y):
+        return float((x & y).sum()) / max(1, int((x | y).sum()))
+
+    shapes = []
+    boxes = []
+    for x, y in ((a,b), (b,a)):
+        mask = ((x.min(axis=2) >= 205) &
+                (x.max(axis=2)-x.min(axis=2) <= 65) &
+                ((x-y).mean(axis=2) > 40) & (diff > 60))
+        yy, xx = np.where(mask)
+        if not 6 <= len(xx) <= min(400, .0002*w*h):
+            return False
+        l,t,r,bot = int(xx.min()),int(yy.min()),int(xx.max())+1,int(yy.max())+1
+        bw,bh = r-l,bot-t
+        if not (3 <= bw <= max(6, round(.018*w)) and
+                4 <= bh <= max(8, round(.026*h)) and .35 <= bw/bh <= 1.1):
+            return False
+        shape = np.asarray(Image.fromarray(mask[t:bot,l:r].astype(np.uint8)*255)
+                           .resize((24,24), Image.Resampling.NEAREST)) > 0
+        # The arrow has a pointed top-left, flared middle and narrow tail.
+        top_left = int(shape[:6,:12].sum())
+        top_right = int(shape[:6,12:].sum())
+        if not (.20 <= shape.mean() <= .65 and top_left >= 6 and
+                top_right <= .15*top_left and shape[-6:].mean() <= .45 and
+                iou(shape,reference) >= .53):
+            return False
+        shapes.append(shape)
+        pad = max(3,round(.004*h))
+        boxes.append((max(0,l-pad),max(0,t-pad),min(w,r+pad),min(h,bot+pad)))
+    if iou(*shapes) < .53:
+        return False
+    l,t,r,bot = boxes[0]
+    l2,t2,r2,bot2 = boxes[1]
+    if l < r2 and l2 < r and t < bot2 and t2 < bot:
+        return False
+    allowed = np.zeros(diff.shape,dtype=bool)
+    for l,t,r,bot in boxes:
+        allowed[t:bot,l:r] = True
+    # Allow mild codec ringing, not another changed feature elsewhere.
+    return (np.count_nonzero((diff > 60) & ~allowed) == 0 and
+            np.count_nonzero((diff > 40) & ~allowed) <= 2 and
+            np.count_nonzero((diff > 25) & ~allowed) <= .00015*w*h)
 
 def compare(early, late):
     """Match type and percentage of low-resolution pixels within RGB tolerance."""
@@ -146,13 +211,16 @@ def compare(early, late):
                      and float((body > 25).mean()) <= .0003
                      and np.count_nonzero(changed_tiles) >= 12
                      and int(changed_tiles.max()) <= .1 * changed_count)
-        if (strong <= .00015 and hd_peak <= .045) or cursor or resampled:
+        pointer = (not cursor and not resampled and
+                   .00015 < strong <= .0004 and hd_peak <= .045 and
+                   moved_pointer(early, late))
+        if (strong <= .00015 and hd_peak <= .045) or cursor or resampled or pointer:
             # Very small body changes with conflicting readable text deserve
             # review, as do exact pixels paired with contradictory OCR.
             if (aok and bok and meaningful_a - meaningful_b and meaningful_b - meaningful_a
                     and (hd_peak > .035 or np.array_equal(a,b))):
                 return result()
-            return result("near-visual")
+            return result("near-visual-cursor" if pointer else "near-visual")
 
     # Retain conservative text/visual and progressive text reveal matching
     # only when OCR contains compatible evidence. No automatic photo reveal
@@ -224,6 +292,25 @@ def proposals(root, roi_mode):
             groups.append([i])
     result = {n: ("discard", AUTO_DISCARD) for n in names if n not in candidate_set}
     representatives = [g[0] for g in groups]
+    # Zooming/panning changes both apparent scale and crop aspect ratio, so
+    # ordinary normalized pixel comparisons may report zero. Only look for
+    # geometric similarity among kept groups, mainly image-only slides.
+    # This evidence is advisory and never enters the duplicate graph.
+    geometry = {}
+    registered = {}
+    for pos,i in enumerate(representatives):
+        for j in representatives[pos+1:]:
+            a,b = min(i,j),max(i,j)
+            if (similarities[a,b] >= SUGGESTION_MINIMUM or
+                    (feats[a].reliable and feats[b].reliable) or
+                    quantity_conflict(feats[a],feats[b])):
+                continue
+            for k in (a,b):
+                if k not in geometry:
+                    geometry[k] = registration_feature(file_at(root,"slides/"+order[k]))
+            hint = aligned_similarity(geometry[a],geometry[b])
+            if hint is not None:
+                registered[a,b] = hint
     for group in groups:
         last = group[0]
         rep = order[last]
@@ -241,6 +328,24 @@ def proposals(root, roi_mode):
         if similar:
             comment += "; similar (visual only): " + ", ".join(
                 f"{order[j]} {score:.1f}%" for score,j in similar[:SUGGESTION_LIMIT])
+        # Keep the existing visual-only suggestions distinct from the aligned
+        # overlap score. Report each frame's coverage so a close-up is not
+        # mistaken for a full-slide duplicate.
+        zoom_hints = []
+        for other in representatives:
+            if other == last:
+                continue
+            hint = registered.get((min(last,other),max(last,other)))
+            if hint is None:
+                continue
+            own,peer = ((hint.coverage_first,hint.coverage_second) if last < other
+                        else (hint.coverage_second,hint.coverage_first))
+            zoom_hints.append((hint.score,other,own,peer))
+        zoom_hints.sort(key=lambda t: (-t[0],abs(t[1]-last),t[1]))
+        if zoom_hints:
+            comment += "; similar (zoom/pan): " + ", ".join(
+                f"{order[j]} {score:.1f}% aligned (overlap {own:.0%}/{peer:.0%})"
+                for score,j,own,peer in zoom_hints[:SUGGESTION_LIMIT])
         result[rep] = ("keep", comment)
         for i in group[1:]:
             score = similarities[i,last]

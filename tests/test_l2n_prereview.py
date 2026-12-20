@@ -1,5 +1,6 @@
 """Synthetic visual consistency tests; no private lecture images."""
 import json
+import random
 from pathlib import Path
 import sys
 import tempfile
@@ -9,6 +10,7 @@ from PIL import Image, ImageDraw
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from prereview_slides import proposals, run, pair, feature
+from slide_registration import aligned_similarity, registration_feature
 from lecture_export import prepare_review
 
 
@@ -110,6 +112,83 @@ class PreReviewTests(unittest.TestCase):
         self.assertEqual([r[1] for r in rows], ["keep", "keep"])
         self.assertIn(names[1], rows[0][2])
         self.assertIn("similar (visual only)", rows[0][2])
+
+    def test_textless_moved_cursor_keeps_latest(self):
+        base = Image.new("RGB", (954,686), "#24486d")
+        ImageDraw.Draw(base).ellipse((300,70,650,630), fill="#a38068")
+        images = []
+        for x,y in ((410,170),(520,320)):
+            image = base.copy()
+            ImageDraw.Draw(image).polygon(
+                [(x+round(u*9/23),y+round(v*9/23)) for u,v in
+                 [(0,0),(0,18),(6,13),(12,23),(17,20),(11,12),(23,12)]],
+                fill="white")
+            images.append(image)
+        # Nonadjacent return, no meaningful OCR, moved pointer.
+        names = self.fixture([images[0], self.textured_scene(73), images[1]],
+                             ["", "", "If"])
+        rows = proposals(self.root,"off")
+        self.assertEqual([r[1] for r in rows], ["duplicate","keep","keep"])
+        self.assertIn(names[-1], rows[0][2])
+        self.assertIn("near-visual-cursor", rows[0][2])
+
+    def test_moved_small_white_spots_are_not_cursors(self):
+        base = Image.new("RGB", (954,686), "#24486d")
+        ImageDraw.Draw(base).ellipse((300,70,650,630), fill="#a38068")
+        images = []
+        for x,y in ((410,170),(520,320)):
+            image = base.copy()
+            ImageDraw.Draw(image).ellipse((x,y,x+8,y+8), fill="white")
+            images.append(image)
+        self.fixture(images, ["", ""])
+        self.assertEqual([r[1] for r in proposals(self.root,"off")], ["keep","keep"])
+
+    @staticmethod
+    def textured_scene(seed):
+        # Synthetic colored scene, not a medical photograph. Multiple
+        # irregular details make scale/translation observable.
+        rng = random.Random(seed)
+        im = Image.new("RGB", (640, 420), "#193877")
+        d = ImageDraw.Draw(im)
+        for i in range(90):
+            x,y = rng.randrange(20,610),rng.randrange(20,390)
+            w,h = rng.randrange(8,100),rng.randrange(8,75)
+            color = rng.choice(("#bd8265","#933252","#e5bf8c","#693b38","#385d55"))
+            d.ellipse((x,y,x+w,y+h),fill=color)
+        return im
+
+    def test_zoom_pan_different_ratio_suggestions_only(self):
+        wide = self.textured_scene(73)
+        narrow = wide.crop((130,65,520,345)).resize((780,560),Image.Resampling.BICUBIC)
+        other = wide.crop((45,70,565,330)).resize((1040,520),Image.Resampling.BICUBIC)
+        # A different aspect ratio, crop and resample, plus no OCR.
+        names = self.fixture([wide,narrow,other], ["", "", ""])
+        rows = proposals(self.root,"off")
+        self.assertEqual([r[1] for r in rows],["keep"]*3)
+        for row in rows:
+            self.assertIn("similar (zoom/pan)",row[2])
+            self.assertRegex(row[2],r"[0-9.]+% aligned \(overlap [0-9]+%/[0-9]+%\)")
+        a,b = [registration_feature(self.root/"slides"/name) for name in names[:2]]
+        hint = aligned_similarity(a,b)
+        self.assertIsNotNone(hint)
+        self.assertGreater(hint.score,90)
+        self.assertLess(hint.coverage_first,.75)
+        self.assertGreater(hint.coverage_second,.80)
+        review = self.root/"slides/review.tsv"
+        original = review.read_bytes()
+        run(self.root,"off",False)
+        self.assertEqual(review.read_bytes(),original)
+
+    def test_zoom_hint_rejects_flat_or_different_scene(self):
+        a,b = self.textured_scene(73),self.textured_scene(74)
+        blank = Image.new("RGB",(640,420),"#193877")
+        names = self.fixture([a,b,blank],["", "", ""])
+        features = [registration_feature(self.root/"slides"/n) for n in names]
+        self.assertIsNone(aligned_similarity(features[0],features[1]))
+        self.assertIsNone(aligned_similarity(features[0],features[2]))
+        rows = proposals(self.root,"off")
+        self.assertEqual([r[1] for r in rows],["keep"]*3)
+        self.assertTrue(all("similar (zoom/pan)" not in r[2] for r in rows))
 
     def test_versioned_alternate_preserves_other_reviews(self):
         a = Image.new("RGB", (480, 360), "white")

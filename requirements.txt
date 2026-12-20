@@ -24,6 +24,7 @@ rapidocr-onnxruntime>=1.3
 # --- Imaging / slides ---
 Pillow>=10.0
 numpy>=1.24
+scipy>=1.11.4         # scale/translation registration for slide review hints
 PyMuPDF>=1.24          # `fitz` — PDF page render + text extraction (Path B, N-up crop)
 ImageHash>=4.3         # perceptual hashing for adjacent-frame dedup
 
