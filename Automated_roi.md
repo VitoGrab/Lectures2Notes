@@ -104,10 +104,30 @@ For audio-only jobs, skip all visual steps.
   The localized frame fallback requires dark side margins; it is not a general
   detector for slides whose background is indistinguishable from the frame or
   label. Local OCR and geometry are still required.
-  Both geometry profiles are selected independently for each frame; sharing
-  layout can change within one recording.
-  Unsupported layouts, ambiguous edges or unconfirmed labels yield `unknown`,
-  not proven absence. A shared area may contain additional program controls;
+  Both geometry profiles are first selected independently for each frame;
+  sharing layout can change within one recording. The v5 borderless profile
+  resolves competing photo/slide edges by requiring a broad dark exterior
+  strip. When no strong pair exists, it may use a lower-contrast edge
+  (12 instead of 22 grayscale levels) if the other side remains strongly
+  supported and the wide exterior evidence identifies a unique pair. The
+  same wide-margin check distinguishes a photo's black bottom border from
+  the actual lower slide edge. Nearly empty dark crops abstain in both
+  profiles.
+  For unresolved borderless geometry only, a second pass in both directions
+  may inherit the rectangle from a directly detected nearby representative.
+  The current frame must independently contain the recognized green banner
+  at a matching location, have the same resolution, and support the previous
+  boundaries (broad dark exterior and partial current contrast on every
+  side). Recheck current non-empty content and derive the crop's top trim
+  from the current banner. No label, unconfirmed/ambiguous label, blank
+  share, changed layout, or incompatible evidence stops propagation.
+  Never chain inherited rectangles as anchors or transfer a bordered
+  profile's inner crop. The maximum reach is three representative
+  occurrences and 180 seconds between the closest interval endpoints;
+  two plausible but disagreeing anchors yield no crop.
+  These conservative thresholds are heuristics, not a dense timeline.
+  Unsupported layouts, unresolved ambiguity or unconfirmed labels yield
+  `unknown`, not proven absence. A shared area may contain additional program controls;
   it is not automatically certified as a clean slide.
 - The banner overlaps the presentation in the reference recording. Trim the
   full-width top strip through the banner's lower edge plus a small margin;
@@ -122,7 +142,9 @@ For audio-only jobs, skip all visual steps.
   `roi_not_proposed` placeholders for unknowns) and `roi_report.json`
   (half-open source-pixel boxes, including `shared_area_box` when an explicit
   green frame is detected, normalized crop boxes, reason, top trim,
-  counts, source/output hashes, engine version and review state). Proposal
+  counts, source/output hashes, engine version and review state). V5 also
+  records the direct reason, geometry source (direct/inherited), anchor
+  occurrence ID, and the total number of inherited proposals. Proposal
   OCR and timestamp rows have `review_required=true` and
   `export_eligible=false`. Unknown frames remain available in the original
   `slides/`; no full-frame fallback is copied into the proposal directory.
@@ -136,8 +158,10 @@ For audio-only jobs, skip all visual steps.
   receives completed WORK artifacts with originals ignored by Git.
   Keep/discard/duplicate decisions belong to the operator, not ROI.
 - Only proposed final JPEGs and JSON are staged on persistent storage for
-  atomic directory publication. Processing is sequential, one representative
-  image at a time; the label OCR uses an in-memory PNG pipe. No intermediate
+  atomic directory publication. Direct geometry, bounded forward/backward
+  fallback, and crop/OCR are separate passes; only one representative image
+  at a time is loaded and all rereads are checked against the source hashes.
+  The label OCR uses an in-memory PNG pipe. No intermediate
   frame set, audio scratch, model or external service is needed. A failed
   crop OCR or mismatched/changing inputs aborts publication. A zero-candidate
   result is explicitly reported and is not an ASR failure. Existing
@@ -216,6 +240,31 @@ committed as fixtures.
 
 Keep the report locally with original evidence; manually approve images and
 OCR before study-repository import. No automatic import or Markdown here.
+
+Photo-edge regression (2026-12-28, supplied 1536x864 frames):
+`14062.jpg` and `14063.jpg` previously returned `ambiguous_side_edges`
+despite successful local Polish share-label recognition. The first has
+competing right and bottom edges from an inset black-bordered photograph;
+the second has a dark photograph touching the right slide edge. Both now
+return presentation box `[302,126,1234,825]` and crop
+`[302,147,1234,825]` (half-open LTRB), independently without inheritance.
+Validated with real local Tesseract English OCR on the supplied WebP-encoded
+attachments. Synthetic public regressions reproduce the geometry failures
+and test forward/backward inheritance, empty shares, label confirmation,
+layout changes, anchor conflicts, limits, and review/report integration.
+Keep the actual screenshots in private storage, not Git (meeting UI and
+clinical imagery). To also run the exact-image regression, put the two
+supplied attachments in a private directory under their original names:
+
+```bash
+L2N_ROI_PRIVATE_FIXTURES=/path/to/private/roi-fixtures \
+  L2N_ROI_TEST_LANGUAGES=pol+eng \
+  .venv/bin/python -m unittest discover -s tests -p test_l2n_zoom_roi.py -v
+```
+
+Set `L2N_ROI_TEST_LANGUAGES=eng` on environments with only the English
+language pack. The private-image regression is skipped by default; the
+synthetic tests always run.
 
 ## 3. Target pipeline
 

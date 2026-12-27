@@ -2,6 +2,7 @@
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 
 import tempfile
@@ -14,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 import crop_zoom_slides as stage
 from lecture_export import finalize_layout, recrop_directory, verify_unified
-from zoom_roi import banner_phrase, green_banners, green_share_frames, propose
+from zoom_roi import Proposal, banner_phrase, green_banners, green_share_frames, inherit_geometry, propose, read_banner
 
 
 def presentation(shift=0, banner=True):
@@ -234,6 +235,179 @@ class BorderedGeometryTests(unittest.TestCase):
         self.assertEqual(green_share_frames(presentation(banner=False)), [])
 
 
+def dark_photo_edge(kind="partial"):
+    """Synthetic analogue of a dark clinical photo at a full slide edge."""
+    im = presentation()
+    d = ImageDraw.Draw(im)
+    if kind == "low_contrast":
+        # A smooth darkening edge avoids manufacturing a second sharp
+        # vertical boundary inside the simulated photograph.
+        for x in range(650,750):
+            level = max(16, round(238 - (238-16)*(x-650)/85))
+            d.line((x,160,x,544), fill=(level,)*3)
+    elif kind == "partial":
+        d.rectangle((710,160,749,544), fill="#060606")
+        for y in range(160,545,40):
+            d.rectangle((710,y,749,min(y+15,544)), fill="#222222")
+    elif kind == "black":
+        d.rectangle((200,174,749,544), fill="black")
+        d.rectangle((430,250,475,255), fill="#cccccc")
+    else:
+        raise ValueError(kind)
+    return im
+
+
+class PhotoEdgeTests(unittest.TestCase):
+    def test_inset_black_photo_border(self):
+        # Both the internal photo and the true slide have contrast edges;
+        # only the latter has a broad dark exterior.
+        im = presentation()
+        d = ImageDraw.Draw(im)
+        d.rectangle((200,174,749,544), fill="#888888")
+        d.rectangle((230,205,719,515), fill="black")
+        d.rectangle((241,205,707,503), fill="#d0a6a6")
+        p = propose(im, "", lambda *_: "Oglądasz ekran Test")
+        self.assertEqual(p.reason, "zoom_banner_and_wide_margin_edges_top_strip_trimmed")
+        self.assertEqual(p.presentation_box, (200,160,750,545))
+        self.assertEqual(p.crop_box, (200,174,750,545))
+
+    def test_dark_photo_right_edge(self):
+        p = propose(dark_photo_edge("low_contrast"), "", lambda *_: "Oglądasz ekran Test")
+        self.assertEqual(p.reason, "zoom_banner_and_low_contrast_edges_top_strip_trimmed")
+        self.assertEqual(p.presentation_box, (200,160,750,545))
+
+    def test_partial_edge_needs_an_anchor(self):
+        im = dark_photo_edge()
+        anchor = propose(presentation(), "", lambda *_: "Oglądasz ekran Test")
+        direct = propose(im, "", lambda *_: "Oglądasz ekran Test")
+        self.assertEqual(direct.reason, "ambiguous_side_edges")
+        p = inherit_geometry(im, direct, anchor)
+        self.assertEqual(p.crop_box, anchor.crop_box)
+        self.assertTrue(p.review_required)
+        # Reusing an already inherited rectangle is forbidden.
+        self.assertIsNone(inherit_geometry(im, direct, p))
+
+    def test_no_inheritance_into_blank_or_unconfirmed_shares(self):
+        anchor = propose(presentation(), "", lambda *_: "Oglądasz ekran Test")
+        for im, ocr in [
+            (dark_photo_edge("black"), lambda *_: "Oglądasz ekran Test"),
+            (dark_photo_edge(), lambda *_: "unrelated green graphic"),
+            (presentation(banner=False), lambda *_: "Oglądasz ekran Test"),
+            (bordered_share(kind="blank"), lambda *_: "Oglądasz ekran Test"),
+        ]:
+            with self.subTest(im=im, ocr=ocr):
+                direct = propose(im, "Oglądasz ekran Test", ocr)
+                self.assertIsNone(direct.crop_box)
+                self.assertIsNone(inherit_geometry(im, direct, anchor))
+
+    def test_changed_layout_cannot_reuse_old_edges(self):
+        anchor = propose(presentation(), "", lambda *_: "Oglądasz ekran Test")
+        im = dark_photo_edge()
+        d = ImageDraw.Draw(im)
+        # Same banner, but an expanded slide: the old exterior is now content.
+        d.rectangle((750,160,830,544), fill="#999999")
+        direct = propose(im, "", lambda *_: "Oglądasz ekran Test")
+        # If direct succeeded, it must have used a different box; otherwise
+        # the previous rectangle must not be inherited.
+        self.assertNotEqual(direct.crop_box, anchor.crop_box)
+        self.assertIsNone(inherit_geometry(im, direct, anchor))
+
+
+class InheritanceTests(unittest.TestCase):
+    def resolve(self, images, timeline=None, ocr=None):
+        if timeline is None:
+            timeline = [{"slide": i+1, "first_ts": i*10, "timestamp": i*10+9}
+                        for i in range(len(images))]
+        ocr = ocr or (lambda *_: "Oglądasz ekran Test")
+        direct = [propose(im, "", ocr) for im in images]
+        return stage.resolve_inheritance(timeline, direct,
+                                         [im.size for im in images], images.__getitem__)
+
+    def test_forward_and_backward(self):
+        for images, anchors in [
+            ([presentation(), dark_photo_edge()], [None, 0]),
+            ([dark_photo_edge(), presentation()], [1, None]),
+            ([presentation(), dark_photo_edge(), presentation()], [None, 0, None]),
+        ]:
+            with self.subTest(anchors=anchors):
+                resolved = self.resolve(images)
+                self.assertEqual([a for _, a in resolved], anchors)
+                self.assertTrue(all(p.crop_box == (200,174,750,545) for p,_ in resolved))
+
+    def test_barriers_and_fresh_direct_layout(self):
+        for blank in [presentation(banner=False), dark_photo_edge("black"),
+                      bordered_share(kind="blank")]:
+            with self.subTest(blank=blank):
+                p = self.resolve([presentation(), blank, dark_photo_edge()])
+                self.assertIsNone(p[1][0].crop_box)
+                self.assertIsNone(p[2][0].crop_box)
+                self.assertIsNone(p[2][1])
+        p = self.resolve([presentation(), presentation(-100), dark_photo_edge()])
+        self.assertEqual(p[1][0].crop_box, (100,174,650,545))
+        self.assertIsNone(p[2][0].crop_box)
+        p = self.resolve([presentation(), dark_photo_edge().resize((1100,660))])
+        self.assertIsNone(p[1][1])
+
+    def test_distance_limit_and_no_chaining(self):
+        resolved = self.resolve([presentation()] + [dark_photo_edge()]*4)
+        self.assertEqual([a for _, a in resolved], [None, 0, 0, 0, None])
+        self.assertIsNone(resolved[-1][0].crop_box)
+        timeline = [{"slide":1,"first_ts":0,"timestamp":9},
+                    {"slide":2,"first_ts":190,"timestamp":200}]
+        resolved = self.resolve([presentation(), dark_photo_edge()], timeline)
+        self.assertIsNone(resolved[1][0].crop_box)
+
+    def test_disagreeing_anchors_abstain(self):
+        im = presentation()
+        direct = [Proposal("presentation", "direct", (400,158,550,172),
+                           (200,160,750,545), (200,174,750,545)),
+                  Proposal("unknown", "ambiguous_side_edges", (400,158,550,172)),
+                  Proposal("presentation", "direct", (400,158,550,172),
+                           (160,160,790,545), (160,174,790,545))]
+        timeline = [{"slide":i+1, "first_ts":i*10, "timestamp":i*10+9}
+                    for i in range(3)]
+
+        def plausible(_, current, anchor):
+            return Proposal("presentation", "zoom_inherited_geometry_top_strip_trimmed",
+                            current.banner, anchor.presentation_box, anchor.crop_box)
+
+        # Isolate the arbitration rule: even if both validations appear
+        # plausible, incompatible direct anchors must not yield a crop.
+        with patch.object(stage, "inherit_geometry", side_effect=plausible):
+            result = stage.resolve_inheritance(timeline, direct,
+                                               [im.size]*3, lambda _: im)
+        self.assertEqual(result[1], (direct[1], None))
+
+    def test_current_banner_ocr_is_required(self):
+        im1, im2 = presentation(), dark_photo_edge()
+        resolved = self.resolve([im1, im2], ocr=lambda im, box:
+                                "Oglądasz ekran Test" if im is im1 else "unrelated")
+        self.assertIsNone(resolved[1][0].crop_box)
+        self.assertIsNone(resolved[1][1])
+
+
+@unittest.skipUnless(os.environ.get("L2N_ROI_PRIVATE_FIXTURES"),
+                     "private recording samples not stored in Git")
+class PrivatePhotoRegressionTests(unittest.TestCase):
+    def test_reported_frames_14062_and_14063(self):
+        root = Path(os.environ["L2N_ROI_PRIVATE_FIXTURES"])
+        languages = os.environ.get("L2N_ROI_TEST_LANGUAGES", "pol+eng")
+        for name, reason in [
+            ("14062.jpg", "zoom_banner_and_wide_margin_edges_top_strip_trimmed"),
+            ("14063.jpg", "zoom_banner_and_low_contrast_edges_top_strip_trimmed"),
+        ]:
+            with self.subTest(name=name):
+                with Image.open(root / name) as im:
+                    p = propose(im, "", lambda image, box: read_banner(image, box, languages, 2))
+                self.assertEqual(p.reason, reason)
+                self.assertEqual(p.status, "presentation")
+                for actual, expected in zip(p.presentation_box, (302,126,1234,825)):
+                    self.assertLessEqual(abs(actual-expected), 2)
+                for actual, expected in zip(p.crop_box, (302,147,1234,825)):
+                    self.assertLessEqual(abs(actual-expected), 2)
+                self.assertTrue(p.review_required)
+
+
 def source_fixture(root: Path):
     (root / "slides").mkdir()
     timeline, raw = [], []
@@ -363,6 +537,28 @@ class StageTests(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertEqual(review.read_bytes(), manual)
         self.assertFalse((self.root / "another_roi/slides/review.tsv").exists())
+
+    def test_inheritance_in_report_and_review(self):
+        # Backward inheritance: difficult first, independently detected next.
+        dark_photo_edge().save(self.root / "slides/frame_0001.jpg", quality=100, subsampling=0)
+        presentation().save(self.root / "slides/frame_0002.jpg", quality=100, subsampling=0)
+        before = snapshot(self.root)
+        report = stage.run(self.root)
+        self.assertEqual((report["n_crops"], report["n_inherited"]), (2,1))
+        first, second = report["frames"]
+        self.assertEqual(first["geometry_source"], "inherited")
+        self.assertEqual(first["inherited_from_slide_id"], 2)
+        self.assertEqual(first["direct_reason"], "ambiguous_side_edges")
+        self.assertTrue(first["review_required"])
+        self.assertFalse(first["export_eligible"])
+        self.assertEqual(first["crop_box"], second["crop_box"])
+        self.assertEqual(second["geometry_source"], "direct")
+        self.assertIsNone(second["inherited_from_slide_id"])
+        after = snapshot(self.root)
+        self.assertEqual({k: after[k] for k in before}, before)
+        finalize_layout(self.root)
+        self.assertEqual(verify_unified(self.root)[1], ["frame_0001.jpg", "frame_0002.jpg"])
+        self.assertIn("frame_0001.jpg\tpending", (self.root / "slides/review.tsv").read_text())
 
     def test_no_candidates_is_explicit(self):
         with patch.object(stage, "read_banner", lambda *_: "not the share label"):

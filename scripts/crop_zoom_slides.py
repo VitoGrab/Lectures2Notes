@@ -23,7 +23,7 @@ from PIL import Image
 from _common import contained_path, safe_basename, fmt_hms, laplacian_variance
 from quick_ocr import (derive_density, derive_title_guess, file_size_kb,
                        tesseract_text_ex)
-from zoom_roi import propose, read_banner
+from zoom_roi import INHERITABLE_REASONS, inherit_geometry, propose, read_banner
 
 
 def sha(data: bytes) -> str:
@@ -108,6 +108,84 @@ def no_crop_ocr():
     }, {"file_size_kb": 0.0, "laplacian_variance": 0.0, "quick_text_len": 0}
 
 
+# Representative frames are not a dense recording timeline. Limit the
+# fallback to nearby directly detected anchors, never to inherited anchors.
+MAX_INHERIT_OCCURRENCES = 3
+MAX_INHERIT_SECONDS = 180.0
+
+
+def resolve_inheritance(timeline, direct, sizes, load_image):
+    """Return one (proposal, anchor index or None) per representative.
+
+    Independent forward/backward passes stop at missing/ambiguous share
+    evidence, empty content, inconsistent layout or a large time gap.
+    The input images are loaded only as needed; memory is bounded by a
+    single frame plus per-occurrence metadata.
+    """
+    def interval(i):
+        row = timeline[i]
+        return row.get("first_ts", row["timestamp"]), row["timestamp"]
+
+    def scan(order):
+        found = {}
+        anchor = None
+        for i in order:
+            p = direct[i]
+            if p.crop_box is not None:
+                # The explicit green-frame profile remains independently
+                # detected: it already has a strong rectangle and a separate
+                # dark-share check. Never transfer its inner letterbox.
+                anchor = i if p.shared_area_box is None else None
+                continue
+            if (anchor is None or p.reason not in INHERITABLE_REASONS
+                    or p.banner is None or sizes[i] != sizes[anchor]
+                    or abs(i-anchor) > MAX_INHERIT_OCCURRENCES):
+                anchor = None
+                continue
+            earlier, later = sorted((i, anchor))
+            a_start, a_end = interval(earlier)
+            b_start, b_end = interval(later)
+            if (b_start < a_start or b_end < a_end
+                    or b_start-a_end > MAX_INHERIT_SECONDS):
+                anchor = None
+                continue
+            inherited = inherit_geometry(load_image(i), p, direct[anchor])
+            if inherited is None:
+                # In particular, never propagate past a blank share or a
+                # geometry discontinuity even when its label is still visible.
+                anchor = None
+                continue
+            found[i] = inherited, anchor
+        return found
+
+    forward = scan(range(len(direct)))
+    backward = scan(range(len(direct)-1, -1, -1))
+    resolved = []
+    conflicts = set()
+    for i, original in enumerate(direct):
+        a, b = forward.get(i), backward.get(i)
+        if a and b:
+            w, h = sizes[i]
+            tolerance = (max(3, round(.005*w)), max(3, round(.005*h)))*2
+            if any(abs(x-y) > tol for x, y, tol in
+                   zip(a[0].presentation_box, b[0].presentation_box, tolerance)):
+                # Both directions appear plausible but disagree: abstain.
+                conflicts.add(i)
+                resolved.append((original, None))
+                continue
+            candidate = min((a, b), key=lambda x: abs(i-x[1]))
+        else:
+            candidate = a or b
+        resolved.append(candidate or (original, None))
+    # A conflict discovered during arbitration also breaks continuity for
+    # other candidates using a direct anchor on its opposite side.
+    for i, (_, anchor) in enumerate(resolved):
+        if anchor is not None and any(j in conflicts for j in
+                                      range(min(i, anchor)+1, max(i, anchor))):
+            resolved[i] = direct[i], None
+    return resolved
+
+
 def run(root: Path, roi_dir: str = "slide_roi", languages: str = "pol+eng",
         psm: int = 11, threads: int = 4) -> dict:
     root = root.resolve(strict=True)
@@ -131,23 +209,39 @@ def run(root: Path, roi_dir: str = "slide_roi", languages: str = "pol+eng",
             stage = Path(temp)
             (stage / "slides").mkdir()
             reports, cropped_timeline, cropped_ocr = [], [], []
-            for s, o in zip(timeline, raw):
-                i, filename = s["slide"], s["filename"]
-                source_rel = f"slides/{filename}"
-                # Hash exactly the bytes used for geometry.
+
+            def load_image(index):
+                filename = timeline[index]["filename"]
+                rel = f"slides/{filename}"
                 data = source_path(slides, filename).read_bytes()
-                source_hashes[source_rel] = sha(data)
+                digest = sha(data)
+                if source_hashes.setdefault(rel, digest) != digest:
+                    raise RuntimeError(f"Source changed during ROI analysis: {rel}")
                 with Image.open(io.BytesIO(data)) as original:
-                    image = original.convert("RGB")
-                w, h = image.size
+                    return original.convert("RGB")
+
+            # First get independent geometry and local label evidence for
+            # every representative, including those with no safe crop.
+            direct, sizes = [], []
+            for index, o in enumerate(raw):
+                image = load_image(index)
+                sizes.append(image.size)
                 full_ocr = o.get("ocr", {})
                 full_text = full_ocr.get("quick_text", "") if full_ocr.get("parse_valid") else ""
-                p = propose(image, full_text,
-                            lambda im, box: read_banner(im, box, languages, threads))
+                direct.append(propose(image, full_text,
+                                      lambda im, box: read_banner(im, box, languages, threads)))
+                del image
+            resolved = resolve_inheritance(timeline, direct, sizes, load_image)
+            for index, (s, (p, anchor)) in enumerate(zip(timeline, resolved)):
+                i, filename = s["slide"], s["filename"]
+                source_rel = f"slides/{filename}"
+                w, h = sizes[index]
                 crop = p.crop_box
                 out_file = stage / "slides" / filename
                 if crop:
+                    image = load_image(index)
                     image.crop(crop).save(out_file, quality=95, subsampling=0)
+                    del image
                     ocr, entropy = crop_ocr(out_file, languages, psm, threads)
                 else:
                     ocr, entropy = no_crop_ocr()
@@ -157,6 +251,9 @@ def run(root: Path, roi_dir: str = "slide_roi", languages: str = "pol+eng",
                     "slide_id": i, "filename": filename, "source": source_rel,
                     "timestamp_start": first, "timestamp_end": end,
                     "source_size": [w, h], "status": p.status, "reason": p.reason,
+                    "direct_reason": direct[index].reason,
+                    "geometry_source": "inherited" if anchor is not None else ("direct" if crop else None),
+                    "inherited_from_slide_id": timeline[anchor]["slide"] if anchor is not None else None,
                     "banner_box": p.banner, "presentation_box": p.presentation_box,
                     "shared_area_box": p.shared_area_box,
                     "crop_box": crop,
@@ -184,18 +281,21 @@ def run(root: Path, roi_dir: str = "slide_roi", languages: str = "pol+eng",
             write_json(stage / "slides" / "timestamps.json", cropped_timeline)
             write_json(stage / "slides_raw.json", cropped_ocr)
             report = {
-                "schema": 1, "profile": "zoom_browser_share_v4",
+                "schema": 1, "profile": "zoom_browser_share_v5",
                 "state": "review_required" if n_crops else "no_crop_candidates",
                 "complete": True, "coordinate_convention": "half-open LTRB pixels",
                 "representative_frames_only": True, "auto_export": False,
                 "settings": {"languages": languages, "psm": psm, "ocr_threads": threads,
-                             "tesseract_version": version},
+                             "tesseract_version": version,
+                             "max_inherit_occurrences": MAX_INHERIT_OCCURRENCES,
+                             "max_inherit_seconds": MAX_INHERIT_SECONDS},
                 "source_sha256": source_hashes,
                 "output_sha256": {
                     "slides/timestamps.json": sha((stage / "slides/timestamps.json").read_bytes()),
                     "slides_raw.json": sha((stage / "slides_raw.json").read_bytes()),
                 },
                 "n_source_frames": len(reports), "n_crops": n_crops,
+                "n_inherited": sum(r["geometry_source"] == "inherited" for r in reports),
                 "n_unknown": len(reports)-n_crops, "frames": reports,
             }
             write_json(stage / "roi_report.json", report)
@@ -205,7 +305,7 @@ def run(root: Path, roi_dir: str = "slide_roi", languages: str = "pol+eng",
     finally:
         lock.rmdir()
     print(f"[zoom_roi] {report['n_crops']}/{report['n_source_frames']} crop proposals; "
-          f"{report['n_unknown']} unknown. Review required: {dest}")
+          f"{report['n_unknown']} unknown, {report['n_inherited']} inherited. Review required: {dest}")
     return report
 
 
