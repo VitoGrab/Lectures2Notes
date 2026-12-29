@@ -40,7 +40,16 @@ removes the green perimeter, and optionally trims supported symmetric black
 side bars. Dark loading screens remain unknown. A suspected editing ribbon
 retains the complete shared application area, including editing controls,
 instead of discarding it or trying to crop its internal slide. Both profiles
-are chosen per representative frame, not per recording.
+are first chosen independently per representative frame, not per recording.
+The v5 borderless detector handles competing internal photograph edges and
+low-contrast slide boundaries using supported broad dark exterior margins.
+If geometry still fails, a bounded forward/backward pass may reuse a directly
+observed nearby borderless ROI only when the current local green share label,
+resolution, boundaries and non-empty content independently validate it.
+It never inherits the share state, propagates past an unsupported frame,
+or chains inherited anchors. The report identifies inherited geometry and
+its source occurrence. See `Automated_roi.md` for the private-image
+regression command and limitations.
 Some shared-program UI or dark margins can remain; review is still mandatory.
 A banner overlapping the slide may require trimming and manual recovery of
 obscured content; every crop is marked non-export-eligible pending review.
@@ -430,9 +439,9 @@ crops are queued for re-review with their prior decision preserved in the
 comment. No media extraction or ASR is required. The operation cannot recover
 a slide absent from the original extraction. A recovered frame previously
 marked only `discard / ROI: no crop` becomes `pending`, without overriding
-an explicit human decision. The v4 Zoom profile fixes green-background
-letterboxed crops while retaining the legacy borderless profile. See the
-2026-12-20 regression in `Automated_roi.md`.
+an explicit human decision. The v5 Zoom profile retains the v4 green-background
+fix and improves borderless photo-edge recovery and bounded ROI inheritance.
+See the 2026-12-20 and 2026-12-28 regressions in `Automated_roi.md`.
 
 Tests (synthetic artifacts and mocked inference/SMB integration):
 

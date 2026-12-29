@@ -3,7 +3,8 @@
 The banner is positive evidence only. Geometry is inferred either from a
 supported green share-frame rectangle or from legacy dark-letterbox edges,
 not from the hash mask or a fixed aspect ratio. Unknown is never absence.
-Neither profile certifies that a crop is free of overlays.
+Neither profile certifies that a crop is free of overlays. A temporal fallback
+may reuse a directly observed borderless rectangle, but never share evidence.
 """
 from __future__ import annotations
 
@@ -218,6 +219,11 @@ def frame_banners(image: Image.Image, frame: ShareFrame, min_green_red: int = 65
     return candidates[:12]
 
 
+def has_share_content(gray: np.ndarray) -> bool:
+    """Reject nearly empty dark crops, including a small loading toast."""
+    return bool(gray.size and np.mean(gray >= 45) >= .012)
+
+
 def bordered_geometry(image: Image.Image, banner: Box, frame: ShareFrame) -> Proposal:
     """Recover a reviewable shared area and, where supported, a letterboxed slide."""
     w,h = image.size
@@ -235,7 +241,7 @@ def bordered_geometry(image: Image.Image, banner: Box, frame: ShareFrame) -> Pro
     # The initial "share started" transition is almost entirely dark, except
     # for a tiny toast. Do not treat it as a valid slide. A very dark slide
     # may also abstain; the original always remains available.
-    if np.mean(interior >= 45) < .012:
+    if not has_share_content(interior):
         return unknown('bordered_dark_or_empty_share')
 
     # A conspicuous red Office ribbon followed by gray controls suggests an
@@ -300,23 +306,56 @@ def geometry(image: Image.Image, banner: Box) -> Proposal:
     # For long vertical edges compare strips immediately inside/outside, requiring
     # dark exterior and contrast on most rows. This rejects interior image edges.
     p = gray[y0:y1, :]
-    left, right = [], []
+    left, right, wide_left, wide_right, weak_left, weak_right = [], [], [], [], [], []
+    span = max(3*step, round(.025*w))
     for x in range(step, w - step):
         before = np.median(p[:, x-step:x], axis=1)
         after = np.median(p[:, x:x+step], axis=1)
-        if x < bx0 and np.mean((before < 20) & (after - before >= 22)) >= .72:
-            left.append(x)
-        if x > bx1 and np.mean((after < 20) & (before - after >= 22)) >= .72:
-            right.append(x)
+        if x < bx0:
+            contrast = after-before
+            strong = np.mean((before < 20) & (contrast >= 22)) >= .72
+            weak = strong or np.mean((before < 20) & (contrast >= 12)) >= .72
+            if strong:
+                left.append(x)
+            # A broad exterior strip distinguishes a real letterbox from a
+            # narrow black border INSIDE a photograph. A dark photo edge may
+            # have lower contrast; still require long, coherent support.
+            if weak and x >= span and np.mean(p[:, x-span:x] < 20) >= .90:
+                if strong:
+                    wide_left.append(x)
+                weak_left.append(x)
+        if x > bx1:
+            contrast = before-after
+            strong = np.mean((after < 20) & (contrast >= 22)) >= .72
+            weak = strong or np.mean((after < 20) & (contrast >= 12)) >= .72
+            if strong:
+                right.append(x)
+            if weak and x+span <= w and np.mean(p[:, x:x+span] < 20) >= .90:
+                if strong:
+                    wide_right.append(x)
+                weak_right.append(x)
     # Select the actual boundary in each edge cluster by direct edge strength.
     edge = np.median(np.abs(np.diff(p, axis=1)), axis=0)
+
     def peaks(xs):
         return [max(range(s, e), key=lambda x: (edge[x-1], -abs(x-(s+e-1)/2)))
                 for s, e in runs(np.array(xs, dtype=int))]
-    L, R = peaks(left), peaks(right)
-    pairs = [(l, r) for l in L for r in R if r-l >= .30*w
-             and l <= bx0 - .035*w and r >= bx1 + .035*w
-             and abs((l+r)/2 - (bx0+bx1)/2) <= .13*(r-l)]
+
+    def edge_pairs(L, R):
+        return [(l, r) for l in L for r in R if r-l >= .30*w
+                and l <= bx0 - .035*w and r >= bx1 + .035*w
+                and abs((l+r)/2 - (bx0+bx1)/2) <= .13*(r-l)]
+
+    pairs = edge_pairs(peaks(left), peaks(right))
+    reason = 'zoom_banner_and_supported_edges_top_strip_trimmed'
+    if len(pairs) != 1:
+        pairs = edge_pairs(peaks(wide_left), peaks(wide_right))
+        reason = 'zoom_banner_and_wide_margin_edges_top_strip_trimmed'
+        if not pairs:
+            # At least one edge must retain the original contrast support.
+            pairs = [(l, r) for l, r in edge_pairs(peaks(weak_left), peaks(weak_right))
+                     if l in wide_left or r in wide_right]
+            reason = 'zoom_banner_and_low_contrast_edges_top_strip_trimmed'
     if len(pairs) != 1:
         return Proposal('unknown', 'ambiguous_side_edges', banner)
     l, r = pairs[0]
@@ -337,6 +376,16 @@ def geometry(image: Image.Image, banner: Box) -> Proposal:
         if np.mean((lower < 20) & (upper-lower >= 22)) >= .65 and strengths[y-1] >= 12:
             bottom_candidates.append(y)
     bottom_groups = runs(np.array(bottom_candidates, dtype=int))
+    if len(bottom_groups) > 1:
+        # A photograph can also end with a narrow black border. Retain a
+        # uniquely supported exterior margin rather than arbitrarily picking
+        # the last or the strongest horizontal edge.
+        depth = max(3*step, round(.025*h))
+        bottom_groups = [(lo, hi) for lo, hi in bottom_groups
+                         if any(y+depth <= h and np.mean(inner[y:y+depth] < 20) >= .90
+                                for y in range(lo, hi))]
+        if reason == 'zoom_banner_and_supported_edges_top_strip_trimmed':
+            reason = 'zoom_banner_and_wide_margin_edges_top_strip_trimmed'
     if len(bottom_groups) != 1:
         return Proposal('unknown', 'ambiguous_bottom_edge', banner)
     lo, hi = bottom_groups[0]
@@ -348,8 +397,87 @@ def geometry(image: Image.Image, banner: Box) -> Proposal:
     crop_top = max(top, by1 + max(2, round(.002*h)))
     if crop_top-top > .065*h or bottom-crop_top < .30*h:
         return Proposal('unknown', 'excessive_top_trim', banner)
-    return Proposal('presentation', 'zoom_banner_and_supported_edges_top_strip_trimmed',
-                    banner, (l, top, r, bottom), (l, crop_top, r, bottom))
+    if not has_share_content(gray[crop_top:bottom, l:r]):
+        return Proposal('unknown', 'dark_or_empty_share', banner)
+    return Proposal('presentation', reason, banner,
+                    (l, top, r, bottom), (l, crop_top, r, bottom))
+
+
+# Only these failures have a uniquely confirmed *current* local share label
+# and an unresolved legacy (borderless) geometry. A missing/unconfirmed
+# label, explicit dark share, or ambiguous green frame is a hard barrier.
+INHERITABLE_REASONS = frozenset({
+    'ambiguous_side_edges', 'no_supported_top_edge', 'ambiguous_bottom_edge',
+})
+
+
+def inherit_geometry(image: Image.Image, current: Proposal, anchor: Proposal) -> Proposal | None:
+    """Revalidate a directly observed borderless rectangle on this frame.
+
+    The caller checks source size, time/adjacency and non-chaining. This
+    fallback requires fresh local label confirmation (current.banner),
+    comparable banner position, dark exterior bands and some current edge
+    support on all four boundaries. It does not impose an aspect ratio.
+    """
+    if (current.status != 'unknown' or current.reason not in INHERITABLE_REASONS
+            or current.banner is None or anchor.status != 'presentation'
+            or anchor.banner is None or anchor.presentation_box is None
+            or anchor.crop_box is None or anchor.shared_area_box is not None
+            or anchor.reason == 'zoom_inherited_geometry_top_strip_trimmed'):
+        return None
+    w, h = image.size
+    bx0, by0, bx1, by1 = current.banner
+    tol = (max(4, round(.008*w)), max(4, round(.008*h)))*2
+    if any(abs(a-b) > d for a, b, d in zip(current.banner, anchor.banner, tol)):
+        return None
+    l, t, r, b = anchor.presentation_box
+    step = max(3, round(.003*w))
+    span = max(3*step, round(.025*w))
+    depth = max(3*step, round(.025*h))
+    crop_top = max(t, by1 + max(2, round(.002*h)))
+    if (not (span <= l < bx0 < bx1 < r <= w-span and step <= t < b <= h-depth)
+            or not .30*h <= b-t <= .90*h
+            or crop_top-t > .065*h or b-crop_top < .30*h):
+        return None
+    gray = np.asarray(image.convert('L'), dtype=np.int16)
+    if not has_share_content(gray[crop_top:b, l:r]):
+        return None
+
+    # A grown or shifted share must not be silently cropped: the outside
+    # must remain dark over broad side bands and below the former slide.
+    # A shrunken share is rejected by missing current edge support.
+    y0 = crop_top + step
+    y1 = b - step
+    side = gray[y0:y1]
+    central = gray[:, l+step:r-step]
+    below = central[b:b+depth]
+    if min(np.mean(side[:, l-span:l] < 20),
+           np.mean(side[:, r:r+span] < 20),
+           np.mean(below < 20)) < .90:
+        return None
+
+    def support(outside, inside, axis):
+        outer = np.median(outside, axis=axis)
+        inner = np.median(inside, axis=axis)
+        return np.mean((outer < 20) & (inner-outer >= 8))
+
+    left = support(side[:, l-step:l], side[:, l:l+step], 1)
+    right = support(side[:, r:r+step], side[:, r-step:r], 1)
+    bottom = support(central[b:b+step], central[b-step:b], 0)
+    # Stay away from the label and adjacent Options menu. The far corners
+    # of the upper edge remain useful even if the central slide is dark.
+    corner = max(step, round(.20*(r-l)))
+    top_out = np.concatenate((gray[t-step:t, l+step:l+corner],
+                              gray[t-step:t, r-corner:r-step]), axis=1)
+    top_in = np.concatenate((gray[t:t+step, l+step:l+corner],
+                             gray[t:t+step, r-corner:r-step]), axis=1)
+    top_support = np.mean(np.abs(np.median(top_in, axis=0) -
+                                 np.median(top_out, axis=0)) >= 8)
+    if (min(left, right) < .20 or max(left, right) < .55
+            or bottom < .25 or top_support < .20):
+        return None
+    return Proposal('presentation', 'zoom_inherited_geometry_top_strip_trimmed',
+                    current.banner, (l, t, r, b), (l, crop_top, r, b))
 
 
 def propose(image: Image.Image, full_ocr: str, ocr: Callable[[Image.Image, Box], str]) -> Proposal:
