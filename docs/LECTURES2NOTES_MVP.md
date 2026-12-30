@@ -62,6 +62,50 @@ recordings skip the three visual steps. See Automated_roi.md, section 2A.
 
 The CPU thread override is optional; benchmark it before choosing a default.
 
+## OCR selected photos in an existing NAS audio job
+
+Copy the preselected images into the existing processed audio directory under
+`SMB_OUTPUT`, either directly in that directory or in its `slides/` or
+`photos/` subdirectory (exactly one image location per job). The job must
+already contain a transcript or an audio file. Run from the repository:
+
+    ./process-photos.sh "2026-12-30"
+    ./process-photos.sh "2026-12-30 02" 09:00
+    ./process-photos.sh "2026-12-30 02" 09:00:15
+
+The script uses the same trusted `.env`, SMB connection, local WORK and
+Tesseract profile as `process-lecture.sh`. It downloads only the selected
+images to temporary local storage, runs OCR, and publishes
+`photos_ocr.json` and `photos_ocr.txt` alongside the existing transcript.
+The JSON identifies the original relative image directory. Original photos
+remain untouched on the NAS; local WORK receives the OCR outputs, not a
+second copy of the images. No ASR, cropping, deduplication, or slide extraction
+occurs.
+
+The optional start clock accepts `HH:MM` or `HH:MM:SS` (also dotted
+separators). The date comes from the job name, including suffixed IDs such
+as `2026-12-30 02`; if the job is undated, it is inferred only when the
+recognized photo filename dates agree. Without a usable date or supplied
+start clock, OCR has no relative timeline. Dropbox filenames such as
+`2026-12-30 09.15.01.jpg` and `2026-12-30 09.15.01-01.jpg` retain the
+same capture timestamp and separate image identities. EXIF DateTimeOriginal
+takes priority, with the filename as fallback. The timezone defaults to
+Europe/Warsaw; set `PHOTO_TIMEZONE` in `.env` for another recording zone.
+Duration is used only if a completed local ASR manifest matches the NAS
+transcript checksum; otherwise offsets are estimated and unbounded.
+
+A `review.tsv` is created **in the directory containing the photos**, using
+the usual `filename`, `status`, `comment` columns. Every preselected photo
+starts as `keep` with an empty comment. Add manual descriptions, e.g.
+`table`, `clinical photo`, or any free text. Reruns preserve existing review
+rows and comments, append new images as `keep`, and warn about rows for removed
+images rather than silently discarding annotations. The NAS review is
+canonical; an unchanged local mirror is refreshed, and conflicting local
+edits are retained with a warning. A failed OCR run does not replace previous
+NAS outputs. Uploads are staged, with previous files restored when possible
+on publication failure. Rerun after resolving a failure; do not edit the
+review concurrently during publication.
+
 ## Standalone photo OCR for audio-only exercises
 
 Process the original images directly, independently of `process-lecture.sh`.

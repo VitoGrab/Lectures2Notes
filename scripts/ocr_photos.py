@@ -138,7 +138,7 @@ def order_key(path, capture, zone, absolute_order=False):
         dt = dt if absolute_order and dt else capture.time
     wall = dt.replace(tzinfo=None) if dt else datetime.max
     natural = tuple((1, int(part)) if part.isdigit() else (0, part.casefold())
-                    for part in re.split(r"(\d+)", path.name))
+                    for part in re.split(r"(\d+)", path.stem))
     return (capture is None, wall, natural, path.name)
 
 
@@ -206,6 +206,8 @@ def main(argv=None):
     ap.add_argument("--recording-start", help="explicit ISO start, e.g. 2026-12-30T09:00:00+01:00; overrides metadata")
     ap.add_argument("--recording-duration-sec", type=float, help="optional known recording duration")
     ap.add_argument("--timezone", help="IANA zone for clocks without an offset, e.g. Europe/Warsaw")
+    ap.add_argument("--image-subdir", choices=(".", "photos", "slides"),
+                    help="source location relative to the existing lecture package")
     args = ap.parse_args(argv)
     if not args.images_dir.is_dir():
         ap.error("images_dir must be an existing directory")
@@ -288,6 +290,8 @@ def main(argv=None):
                             "start": start.as_dict() if start else None,
                             "duration_sec": duration, "timezone": args.timezone} if requested else None,
               "photos": photos}
+    if args.image_subdir is not None:
+        result["image_directory"] = args.image_subdir
     atomic_write_json(str(json_path), result)
     write_text(txt_path, photos)
     record_provenance(out, "ocr_photos", [json_path, txt_path],

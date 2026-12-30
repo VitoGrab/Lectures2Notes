@@ -31,7 +31,9 @@ recordings. Original frames and timestamped occurrences are preserved. For
 audio-only exercises with photos, run standalone OCR without a video timeline,
 optionally estimating photo positions from recording and capture timestamps:
 
-    .venv/bin/python scripts/ocr_photos.py /path/to/photos
+    ./process-photos.sh "2026-12-30" 09:00
+
+For photos outside an existing NAS job, use `scripts/ocr_photos.py` directly.
 
 See [the local CPU MVP guide](docs/LECTURES2NOTES_MVP.md) for setup,
 configuration, review and export. The upstream workflow below remains available.
