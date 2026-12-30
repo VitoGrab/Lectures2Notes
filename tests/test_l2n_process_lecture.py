@@ -73,6 +73,13 @@ if "-Tx" in args:
 cmd = shlex.split(args[args.index("-c")+1])
 if cmd[0] == "get":
     shutil.copyfile(directory / cmd[1].replace("\\", "/"), cmd[2])
+elif cmd[0] == "ls":
+    if os.environ.get("L2N_FAIL_LIST") == "1":
+        sys.exit(8)
+    for entry in sorted(directory.iterdir()):
+        attrs = "D" if entry.is_dir() else "A"
+        print(f"  {entry.name:<30}{attrs:>7} {0:8}  Tue Dec 30 12:00:00 2026")
+    print("\n                100 blocks of size 1024. 90 blocks available")
 elif cmd[0] == "cd":
     sys.exit(0 if (directory / cmd[1]).is_dir() else 1)
 elif cmd[0] == "mkdir":
@@ -371,9 +378,82 @@ class ProcessTests(unittest.TestCase):
         remote.mkdir()
         (remote / "review.txt").write_text("existing review")
         run = self.run_job()
-        self.assertNotEqual(run.returncode, 0)
+        self.assertEqual(run.returncode, 0, run.stdout+run.stderr)
         self.assertEqual((remote / "review.txt").read_text(), "existing review")
-        self.assertTrue((self.base / "input" / MEDIA).exists())
+        self.assertTrue((remote.with_name(DATE + " 02") / "slides/review.tsv").exists())
+        self.assertFalse((self.base / "input" / MEDIA).exists())
+
+    def test_same_date_allocates_separate_jobs_and_resumes(self):
+        second = self.add_media("Audio 02.01.2026.m4a")
+        third = self.add_media("Lecture part 3 2026-01-02.mkv")
+        run = self.run_batch(MEDIA, second, third, L2N_FAIL_ASR_MEDIA=third)
+        self.assertEqual(run.returncode, 1, run.stdout+run.stderr)
+        work = self.base / "work"
+        remote = self.nas / "outgoing"
+        for job, media in [(DATE, MEDIA), (DATE + " 02", second), (DATE + " 03", third)]:
+            self.assertEqual((work / job / "source.txt").read_text().strip(), media)
+            self.assertEqual((remote / job / "source.txt").read_text().strip(), media)
+        review = remote / (DATE + " 03") / "slides/review.tsv"
+        review.write_text("human edit")
+        # Removing a lower local/remote slot must not renumber the partial job.
+        shutil.rmtree(work / DATE)
+        shutil.rmtree(remote / DATE)
+        run = self.run_batch(second, third)
+        self.assertEqual(run.returncode, 0, run.stdout+run.stderr)
+        self.assertEqual(review.read_text(), "human edit")
+        self.assertTrue((work / (DATE + " 03") / "status/completed.done").exists())
+        self.assertFalse((work / DATE).exists())
+        self.assertEqual(self.trace.read_text().count("chunked_transcribe.py"), 4)
+        run = subprocess.run(["bash", str(self.repo / "prereview-slides.sh"), DATE + " 03"],
+                             env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(run.returncode, 0, run.stdout+run.stderr)
+        self.assertTrue(review.with_name("review.auto.tsv").exists())
+        self.assertEqual(review.read_text(), "human edit")
+
+    def test_unknown_dates_are_numbered_and_keep_original_stem(self):
+        first = self.add_media("Wykład bez daty.mkv")
+        second = self.add_media("Wykład bez daty.m4a")
+        invalid = self.add_media("Audio 31.02.2026.mp3")
+        # Numbering reserves NAS-only IDs even when the stems differ.
+        remote = self.nas / "outgoing"
+        (remote / "unknown 01 - old lecture").mkdir()
+        run = self.run_batch(first, second, invalid, L2N_FAIL_ASR_MEDIA=first)
+        self.assertEqual(run.returncode, 1, run.stdout+run.stderr)
+        work = self.base / "work"
+        for job, media in [("unknown 02 - Wykład bez daty", first),
+                           ("unknown 03 - Wykład bez daty", second),
+                           ("unknown 04 - Audio 31.02.2026", invalid)]:
+            self.assertEqual((work / job / "source.txt").read_text().strip(), media)
+            self.assertEqual((remote / job / "source.txt").read_text().strip(), media)
+        shutil.rmtree(remote / "unknown 01 - old lecture")
+        run = self.run_batch(first, second, invalid)
+        self.assertEqual(run.returncode, 0, run.stdout+run.stderr)
+        self.assertTrue((work / "unknown 02 - Wykład bez daty/status/completed.done").exists())
+        self.assertFalse(list(work.glob("unknown 01 -*")))
+        self.assertEqual(self.trace.read_text().count("chunked_transcribe.py"), 4)
+        run = subprocess.run(["bash", str(self.repo / "prereview-slides.sh"), "--all"],
+                             env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(run.returncode, 0, run.stdout+run.stderr)
+        self.assertTrue((remote / "unknown 02 - Wykład bez daty/slides/review.auto.tsv").exists())
+
+    def test_local_only_names_are_reserved(self):
+        media = self.add_media("Audio 2026-01-02.m4a")
+        work = self.base / "work"
+        (work / DATE).mkdir(parents=True)
+        (work / DATE / "source.txt").write_text("Other recording.mkv\n")
+        (work / (DATE + " 02")).mkdir()
+        run = self.run_job(media=media)
+        self.assertEqual(run.returncode, 0, run.stdout+run.stderr)
+        self.assertEqual((work / DATE / "source.txt").read_text(), "Other recording.mkv\n")
+        self.assertEqual((work / (DATE + " 03") / "source.txt").read_text().strip(), media)
+        self.assertTrue((self.nas / "outgoing" / (DATE + " 03") / "transcript.json").exists())
+
+    def test_failed_nas_listing_does_not_allocate_a_job(self):
+        run = self.run_job(L2N_FAIL_LIST="1")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("Cannot list NAS output directory", run.stderr)
+        self.assertFalse((self.base / "work" / DATE).exists())
+        self.assertFalse(self.trace.exists())
 
     def test_audio_skips_visual_stages(self):
         media = "Audio 02.01.2026.m4a"

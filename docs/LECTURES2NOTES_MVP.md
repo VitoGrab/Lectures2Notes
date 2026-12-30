@@ -166,7 +166,7 @@ in a separate restricted authentication file (e.g. mode 0600), not Git.
 The `.env` file and alternate `.env.*` profiles are ignored; the example
 is tracked. For multiple subjects, select an absolute configuration path
 with `LECTURE_ENV_FILE=/path/to/profile.env` and use distinct WORK
-directories if different recordings share a date.
+directories for different source/destination profiles.
 
     cp .env.example .env
     chmod 600 .env
@@ -193,13 +193,19 @@ are rejected before processing. An interrupted or terminated job stops
 the queue. Rerunning the batch resumes incomplete jobs and skips completed
 recordings without replacing their NAS review.
 
-The date is read from YYYY-MM-DD or DD.MM.YYYY in the filename. One distinct
-recording per date is supported in each WORK directory; the runner refuses
-to mix different recordings. Input is copied from SMB into an atomic local
-download. Source recordings on the NAS are not altered. Concurrent runs
-for the same local job are locked. Stage completion is tracked under
-`WORK/DATE/status/`. A partial job must use the same source/destination
-and visual settings. Retrying preserves completed stages and review
+A valid date is read from YYYY-MM-DD or DD.MM.YYYY in the filename and
+used as the lecture ID (e.g. `2026-01-02`). Further recordings for the same
+date receive `2026-01-02 02`, `2026-01-02 03`, etc. Missing or invalid dates
+use `unknown 01 - original filename without extension`, with numbering
+shared by undated recordings. The runner checks both WORK and the NAS
+output directory for occupied names. An existing WORK job is identified
+by its exact `source.txt` and keeps its ID on retries, even if an earlier
+number becomes available. The ID is identical in WORK and on the NAS.
+Input is copied from SMB into an atomic local download. Source recordings
+on the NAS are not altered. Name allocation is serialized within WORK,
+and concurrent runs for the same local job are locked. Stage completion
+is tracked under `WORK/LECTURE_ID/status/`. A partial job must use the same
+source/destination and visual settings. Retrying preserves completed stages and review
 decisions. An old completed job is not retroactively recropped or
 re-exported by the runner; use the standalone crop stage and
 `publish-slide-roi.sh` for existing full-frame NAS jobs.
@@ -217,12 +223,12 @@ but verifies its source/crop hashes rather than silently reusing stale
 or manually changed images. If validation fails, inspect the existing
 ROI result; do not delete the original evidence.
 
-For a Zoom job `WORK/DATE/` is the canonical study-source package.
+For a Zoom job `WORK/LECTURE_ID/` is the canonical study-source package.
 The crop engine temporarily generates `slide_roi/`; the runner validates
 its hashes and finalizes WORK before ASR. The private NAS review copy
 uses the very same filenames, IDs, JSON and review table:
 
-    DATE/
+    LECTURE_ID/
       slides-ready.json             (NAS-only visual publication marker)
       source.txt
       transcript.json
@@ -319,11 +325,12 @@ repository):
 
 For already processed WORK packages, without touching `review.tsv`:
 
-    ./prereview-slides.sh 2025-10-07 2025-10-14
+    ./prereview-slides.sh 2025-10-07 2025-10-14 "2025-10-14 02"
     ./prereview-slides.sh --all
 
-The helper compares local and NAS source/visual metadata and sends only
-`slides/review.auto.tsv`, with no overwrite of a different existing
+The helper accepts the full lecture ID (quote IDs containing spaces),
+including `unknown ...` IDs. It compares local and NAS source/visual
+metadata and sends only `slides/review.auto.tsv`, with no overwrite of a different existing
 alternate file. The default name does not contain an algorithm version.
 If an earlier automatic review differs, keep it and choose a descriptive
 name for the new proposal (including when the earlier file has human edits):
@@ -331,7 +338,7 @@ name for the new proposal (including when the earlier file has human edits):
     ./prereview-slides.sh --output-name review.auto-recheck.tsv --all
 
 It accepts unified or full-frame packages; finalize old split ROI packages first. Use `--nas-unified` if the NAS review copy has
-the DATE-unified suffix. The local-only equivalent is:
+the LECTURE_ID-unified suffix. The local-only equivalent is:
 
     .venv/bin/python scripts/prereview_slides.py "$OUT" --output-name review.auto-recheck.tsv
 
@@ -357,7 +364,7 @@ information in overlapping overlays. The intended study workflow is:
 
 1. Run Lectures2Notes; the NAS review queue is available before ASR starts.
    Leave the generated WORK TSV unchanged and allow ASR to finish.
-2. Move/copy the completed `WORK/DATE/` directory into the appropriate
+2. Move/copy the completed `WORK/LECTURE_ID/` directory into the appropriate
    subject under the study repository (on the LXC, normally
    `/srv/lectures2notes/output`). The study repo ignores originals and
    local processing state; inspect staged files for unintended private data.

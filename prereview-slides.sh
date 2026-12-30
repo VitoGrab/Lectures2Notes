@@ -20,14 +20,27 @@ AUTH="$(realpath -m -- "$AUTH")"
 [[ -r "$AUTH" && -x "$PYTHON" ]] || fail "Missing SMB auth file or Python interpreter"
 command -v smbclient >/dev/null || fail "smbclient is required"
 
+valid_job_id() {
+    local id="$1" date_part
+    # The ID is also interpolated into SMB command strings.
+    [[ "$id" != */* && "$id" != *\\* && "$id" != *\"* &&
+       "$id" != *';'* && "$id" != *'*'* && "$id" != *'?'* &&
+       ! "$id" =~ [[:cntrl:]] ]] || return 1
+    if [[ "$id" =~ ^([0-9]{4}-[0-9]{2}-[0-9]{2})(\ [0-9]{2,})?$ ]]; then
+        date_part="${BASH_REMATCH[1]}"
+        [[ "$(date -d "$date_part" +%F 2>/dev/null)" == "$date_part" ]]
+    else
+        [[ "$id" =~ ^unknown\ [0-9]{2,}\ -\ .*$ ]]
+    fi
+}
+
 if [[ "${1:-}" == --one ]]; then
     [[ $# == 4 ]] || fail "Invalid internal invocation"
     DATE="$2"
     suffix="$3"
     name="$4"
     [[ "$name" =~ ^review\.auto(-[A-Za-z0-9_-]+)?\.tsv$ ]] || fail "Invalid alternate review filename"
-    [[ "$DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ && ( -z "$suffix" || "$suffix" == -unified ) ]] || fail "Invalid date or suffix"
-    [[ "$(date -d "$DATE" +%F)" == "$DATE" ]] || fail "Invalid date"
+    valid_job_id "$DATE" && [[ -z "$suffix" || "$suffix" == -unified ]] || fail "Invalid lecture ID or suffix"
     OUT="$WORK/$DATE"
     [[ -f "$OUT/transcript.json" && -f "$OUT/slides/timestamps.json" && -f "$OUT/source.txt" ]] || fail "Not a processed visual lecture: $OUT"
     exec 9>"$OUT/.lock"
@@ -40,7 +53,7 @@ if [[ "${1:-}" == --one ]]; then
         mode=off
     fi
     "$PYTHON" scripts/prereview_slides.py "$OUT" --roi-mode "$mode" --output-name "$name"
-    TMP="$(mktemp -d "$SCRATCH_DIR/l2n-prereview-$DATE-XXXXXX")"
+    TMP="$(mktemp -d "$SCRATCH_DIR/l2n-prereview-XXXXXX")"
     trap 'rm -rf -- "$TMP"' EXIT
     REMOTE="$SMB_OUTPUT\\$DATE$suffix"
     # Same source and visual metadata, including crop hashes when available.
@@ -80,7 +93,7 @@ while (( $# )); do
             [[ $# -ge 2 ]] || fail "Missing alternate review filename"
             name="$2"
             shift ;;
-        -h|--help) echo "Usage: $0 [--nas-unified] [--output-name review.auto-NAME.tsv] YYYY-MM-DD [YYYY-MM-DD ...] | --all"; exit 0 ;;
+        -h|--help) echo "Usage: $0 [--nas-unified] [--output-name review.auto-NAME.tsv] LECTURE_ID [LECTURE_ID ...] | --all"; exit 0 ;;
         *) dates+=("$1") ;;
     esac
     shift
@@ -88,7 +101,8 @@ done
 [[ "$name" =~ ^review\.auto(-[A-Za-z0-9_-]+)?\.tsv$ ]] || fail "Invalid alternate review filename"
 if (( all )); then
     [[ ${#dates[@]} == 0 ]] || fail "Use dates or --all"
-    for dir in "$WORK"/????-??-??; do
+    for dir in "$WORK"/*; do
+        valid_job_id "${dir##*/}" || continue
         [[ -f "$dir/transcript.json" && -f "$dir/slides/timestamps.json" ]] || continue
         dates+=("${dir##*/}")
     done

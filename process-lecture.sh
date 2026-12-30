@@ -152,25 +152,94 @@ read -r -a ROI_ARGS <<< "$SLIDE_ROI"
    "$MEDIA" != *';'* && "$MEDIA" != *'*'* && "$MEDIA" != *'?'* &&
    ! "$MEDIA" =~ [[:cntrl:]] ]] || fail "Invalid source filename"
 
-if [[ "$MEDIA" =~ ([0-9]{4})-([0-9]{2})-([0-9]{2}) ]]; then
-    DATE="${BASH_REMATCH[1]}-${BASH_REMATCH[2]}-${BASH_REMATCH[3]}"
-elif [[ "$MEDIA" =~ ([0-9]{2})\.([0-9]{2})\.([0-9]{4}) ]]; then
-    DATE="${BASH_REMATCH[3]}-${BASH_REMATCH[2]}-${BASH_REMATCH[1]}"
-else
-    fail "Cannot detect recording date"
-fi
-[[ "$(date -d "$DATE" +%F)" == "$DATE" ]] || fail "Invalid recording date"
-
 case "${MEDIA,,}" in
     *.mkv|*.mp4|*.avi|*.mov|*.webm) TYPE=video ;;
     *.m4a|*.mp3|*.wav|*.aac|*.ogg|*.flac) TYPE=audio ;;
     *) fail "Unsupported media format" ;;
 esac
 LOCAL="$INPUT/$MEDIA"
-OUT="$WORK/$DATE"
-STATUS="$OUT/status"
 
-mkdir -p "$BASE" "$INPUT" "$OUT"
+DATE=""
+if [[ "$MEDIA" =~ ([0-9]{4})-([0-9]{2})-([0-9]{2}) ]]; then
+    DATE="${BASH_REMATCH[1]}-${BASH_REMATCH[2]}-${BASH_REMATCH[3]}"
+elif [[ "$MEDIA" =~ ([0-9]{2})\.([0-9]{2})\.([0-9]{4}) ]]; then
+    DATE="${BASH_REMATCH[3]}-${BASH_REMATCH[2]}-${BASH_REMATCH[1]}"
+fi
+if [[ -n "$DATE" && "$(date -d "$DATE" +%F 2>/dev/null)" != "$DATE" ]]; then
+    DATE=""
+fi
+
+# Serialize name allocation across invocations sharing WORK. The per-job
+# lock below continues to protect the selected recording during processing.
+mkdir -p "$BASE" "$INPUT" "$WORK"
+exec 8>"$WORK/.allocation.lock"
+flock 8
+JOB_ID=""
+local_names=()
+for dir in "$WORK"/*; do
+    [[ -e "$dir" || -L "$dir" ]] || continue
+    name="${dir##*/}"
+    local_names+=("$name")
+    [[ -d "$dir" && ! -L "$dir" && -f "$dir/source.txt" && ! -L "$dir/source.txt" ]] || continue
+    if [[ -n "$DATE" ]]; then
+        [[ "$name" == "$DATE" || "$name" =~ ^$DATE\ [0-9]{2,}$ ]] || continue
+    else
+        [[ "$name" =~ ^unknown\ [0-9]{2,}\ -\ (.*)$ && "${BASH_REMATCH[1]}" == "${MEDIA%.*}" ]] || continue
+    fi
+    # Look for the source before choosing any new name, even if a lower
+    # numbered slot has since been deleted.
+    if [[ "$(cat "$dir/source.txt")" == "$MEDIA" ]]; then
+        [[ -z "$JOB_ID" ]] || fail "Multiple existing jobs for source: $MEDIA"
+        JOB_ID="$name"
+    fi
+done
+
+if [[ -z "$JOB_ID" ]]; then
+    # Also reserve names which exist only on the NAS. A failed listing is
+    # not evidence that the remote destination is empty.
+    [[ -r "$AUTH" ]] || fail "SMB authentication file is not readable"
+    command -v smbclient >/dev/null || fail "smbclient is required"
+    listing=$(LC_ALL=C smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT" -c 'ls') ||
+        fail "Cannot list NAS output directory"
+    remote_names=()
+    while IFS= read -r line; do
+        # smbclient ls: filename, DOS attributes, size, modification time.
+        if [[ "$line" =~ ^[[:space:]]+(.+[^[:space:]])[[:space:]]+[A-Z]+[[:space:]]+[0-9]+[[:space:]] ]]; then
+            remote_names+=("${BASH_REMATCH[1]}")
+        fi
+    done <<< "$listing"
+    index=1
+    while :; do
+        if [[ -n "$DATE" ]]; then
+            if (( index == 1 )); then
+                candidate="$DATE"
+            else
+                printf -v candidate '%s %02d' "$DATE" "$index"
+            fi
+            prefix="$candidate"
+        else
+            printf -v prefix 'unknown %02d - ' "$index"
+            candidate="$prefix${MEDIA%.*}"
+        fi
+        occupied=false
+        for name in "${local_names[@]}" "${remote_names[@]}"; do
+            if [[ -n "$DATE" && "${name,,}" == "$prefix" ]] ||
+               [[ -z "$DATE" && "${name,,}" == "$prefix"* ]]; then
+                occupied=true
+                break
+            fi
+        done
+        if [[ "$occupied" == false ]]; then
+            JOB_ID="$candidate"
+            break
+        fi
+        index=$((index+1))
+    done
+fi
+
+OUT="$WORK/$JOB_ID"
+STATUS="$OUT/status"
+mkdir -p "$OUT"
 exec 9>"$OUT/.lock"
 flock -n 9 || fail "Output directory is locked"
 
@@ -181,6 +250,8 @@ elif [[ -n "$(find "$OUT" -mindepth 1 -maxdepth 1 ! -name .lock -print -quit)" ]
 fi
 mkdir -p "$STATUS"
 printf '%s\n' "$MEDIA" > "$OUT/source.txt"
+flock -u 8
+exec 8>&-
 
 echo "[START] $MEDIA"
 echo "[TYPE]  $TYPE"
@@ -254,19 +325,19 @@ run_roi() {
 publish_slides() (
     set -Eeuo pipefail
     local tmp archive remote_stage file
-    tmp=$(mktemp -d "$SCRATCH_DIR/l2n-slides-$DATE-XXXXXX")
+    tmp=$(mktemp -d "$SCRATCH_DIR/l2n-slides-XXXXXX")
     trap 'rm -rf -- "$tmp"' EXIT
     archive="$tmp/visual.tar"
     touch "$archive"
     "$PYTHON" scripts/lecture_export.py visual-manifest "$OUT" --roi-mode "$ROI_MODE" > "$tmp/local.json"
-    if smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT\\$DATE" \
+    if smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT\\$JOB_ID" \
         -c "get \"slides-ready.json\" \"$tmp/remote.json\"" >/dev/null 2>&1; then
         cmp -s "$tmp/local.json" "$tmp/remote.json" || fail "NAS visual bundle differs"
         echo "[INFO] Slides already published; preserving remote review"
         exit 0
     fi
     "$PYTHON" scripts/lecture_export.py visual-archive "$OUT" --roi-mode "$ROI_MODE" --archive "$archive"
-    remote_stage="l2n-slides-upload-$DATE-${tmp##*-}"
+    remote_stage="l2n-slides-upload-${tmp##*-}"
     smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT" -c "mkdir \"$remote_stage\""
     smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT\\$remote_stage" -Tx "$archive"
     local members
@@ -276,23 +347,23 @@ publish_slides() (
         smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT\\$remote_stage\\slides" \
             -c "setmode \"${file##*/}\" -s"
     done <<< "$members"
-    smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT" -c "rename \"$remote_stage\" \"$DATE\""
+    smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT" -c "rename \"$remote_stage\" \"$JOB_ID\""
     echo "[INFO] Slides and review.tsv ready for human review on NAS"
 )
 
 export_asr_after_slides() (
     set -Eeuo pipefail
     local tmp archive remote_stage item rel
-    tmp=$(mktemp -d "$SCRATCH_DIR/l2n-asr-$DATE-XXXXXX")
+    tmp=$(mktemp -d "$SCRATCH_DIR/l2n-asr-XXXXXX")
     trap 'rm -rf -- "$tmp"' EXIT
     "$PYTHON" scripts/lecture_export.py visual-manifest "$OUT" --roi-mode "$ROI_MODE" > "$tmp/local.json"
-    smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT\\$DATE" \
+    smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT\\$JOB_ID" \
         -c "get \"slides-ready.json\" \"$tmp/remote.json\""
     cmp -s "$tmp/local.json" "$tmp/remote.json" || fail "NAS visual bundle differs"
     archive="$tmp/asr.tar"
     touch "$archive"
     "$PYTHON" scripts/lecture_export.py asr-archive "$OUT" --archive "$archive"
-    remote_stage="l2n-asr-upload-$DATE-${tmp##*-}"
+    remote_stage="l2n-asr-upload-${tmp##*-}"
     smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT" -c "mkdir \"$remote_stage\""
     smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT\\$remote_stage" -Tx "$archive"
     # Publish ASR-only artifacts without overwriting existing files. A retry
@@ -300,26 +371,26 @@ export_asr_after_slides() (
     local -a existing=()
     for item in transcript.json transcript.txt asr_suspects.json asr_audit; do
         if [[ "$item" == asr_audit ]]; then
-            if smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT\\$DATE" -c 'cd "asr_audit"' >/dev/null 2>&1; then
+            if smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT\\$JOB_ID" -c 'cd "asr_audit"' >/dev/null 2>&1; then
                 local members
                 members=$(tar -tf "$archive")
                 while IFS= read -r rel; do
                     [[ "$rel" == asr_audit/* ]] || continue
-                    smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT\\$DATE\\asr_audit" \
+                    smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT\\$JOB_ID\\asr_audit" \
                         -c "get \"${rel##*/}\" \"$tmp/check\""
                     cmp -s "$OUT/$rel" "$tmp/check" || fail "Existing NAS ASR artifact differs: $rel"
                 done <<< "$members"
                 existing+=("$item")
                 continue
             fi
-        elif smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT\\$DATE" \
+        elif smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT\\$JOB_ID" \
             -c "get \"$item\" \"$tmp/check\"" >/dev/null 2>&1; then
             cmp -s "$OUT/$item" "$tmp/check" || fail "Existing NAS ASR artifact differs: $item"
             existing+=("$item")
             continue
         fi
         smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT" \
-            -c "rename \"$remote_stage\\$item\" \"$DATE\\$item\""
+            -c "rename \"$remote_stage\\$item\" \"$JOB_ID\\$item\""
     done
     # Remove only our own redundant staged files from an interrupted retry.
     for item in "${existing[@]}"; do
@@ -342,7 +413,7 @@ export_asr_after_slides() (
 
 export_to_nas() (
     set -Eeuo pipefail
-    ARCHIVE=$(mktemp "$SCRATCH_DIR/.export-${DATE}-XXXXXX.tar")
+    ARCHIVE=$(mktemp "$SCRATCH_DIR/.export-XXXXXX.tar")
     trap 'rm -f -- "$ARCHIVE"' EXIT
     REMOTE_STAGE="l2n-upload-${ARCHIVE##*.export-}"
     REMOTE_STAGE="${REMOTE_STAGE%.tar}"
@@ -365,11 +436,11 @@ export_to_nas() (
         done <<< "$members"
     fi
 
-    # No -f: a preexisting date directory (possibly already reviewed) must
+    # No -f: a preexisting lecture directory (possibly already reviewed) must
     # not be replaced. If publication fails, the temporary upload remains
     # for inspection and the local recording is not removed.
     smbclient "$SMB_SHARE" -A "$AUTH" -D "$SMB_OUTPUT" \
-        -c "rename \"$REMOTE_STAGE\" \"$DATE\""
+        -c "rename \"$REMOTE_STAGE\" \"$JOB_ID\""
     echo "[INFO] Export finished"
 )
 
@@ -415,4 +486,4 @@ fi
 
 run_stage cleanup rm -f -- "$LOCAL"
 date -Iseconds > "$STATUS/completed.done"
-printf '\n[SUCCESS] %s\n[OUTPUT] %s\n[NAS] %s\\%s\n' "$MEDIA" "$OUT" "$SMB_OUTPUT" "$DATE"
+printf '\n[SUCCESS] %s\n[OUTPUT] %s\n[NAS] %s\\%s\n' "$MEDIA" "$OUT" "$SMB_OUTPUT" "$JOB_ID"
