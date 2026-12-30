@@ -62,6 +62,76 @@ recordings skip the three visual steps. See Automated_roi.md, section 2A.
 
 The CPU thread override is optional; benchmark it before choosing a default.
 
+## Standalone photo OCR for audio-only exercises
+
+Process the original images directly, independently of `process-lecture.sh`.
+No ASR, frame extraction, ROI, deduplication, or slide timeline is required.
+
+    .venv/bin/python scripts/ocr_photos.py "$PHOTOS"
+
+The default OCR profile is the local CPU profile (Tesseract `pol+eng`,
+PSM 11, four threads). Use `--languages`, `--psm`, `--ocr-threads`,
+or `--backend rapidocr` if needed. The input folder is scanned non-recursively;
+JPEG, PNG, WebP, BMP, TIFF and HEIC/HEIF (with optional pillow-heif) are
+supported. EXIF orientation is applied to a temporary OCR image only.
+
+The command writes `photos_ocr.json` (schema 1, per-photo text, confidence,
+capture metadata, and OCR/alignment status) and `photos_ocr.txt` (a readable
+text companion) into the photo folder by default. Use `-o "$OUT"` to write
+them beside an existing transcript instead. Original images, filenames and
+ASR files are never modified. The command does not copy photos to the output
+folder, publish to SMB, or overwrite the video slide artifacts. Keep the
+original photos with the study materials; the OCR rows reference their
+original filenames. A rerun refreshes the OCR outputs. An unreadable image
+or OCR failure is recorded per photo, processing continues, and the final
+exit status is nonzero if any image failed. A successful blank OCR result
+is distinct from a failure.
+
+Photo order uses EXIF DateTimeOriginal first, then a timestamp in the
+filename (e.g. `IMG_20261230_101501.jpg`), then generic EXIF DateTime
+(which may be a modification time). Undated images follow in natural
+filename order. File modification time is never used. Default runs do not
+assign relative timestamps: `recording_offset_sec` is null.
+
+Optional estimated alignment against an available original audio/video file:
+
+    .venv/bin/python scripts/ocr_photos.py "$PHOTOS" -o "$OUT" \
+        --recording "$MEDIA" --timezone Europe/Warsaw
+
+The recording's container creation time is preferred, with a filename
+timestamp as fallback. FFprobe also supplies the recording duration.
+Use `--timezone` to interpret a clock without a UTC offset when needed;
+choose the zone of the devices at the time of recording, not the current
+server zone. If timestamps on both sides are naive and no zone is given,
+they are compared as local device clocks. When mixing zoned and unzoned
+timestamps without a declared zone, no offset is assigned. Photo ordering
+in that case is only wall-clock ordering, not a confirmed chronology.
+
+If the original recording is unavailable after processing, use the retained
+source filename (when it contains a full timestamp), or give a known start:
+
+    .venv/bin/python scripts/ocr_photos.py "$PHOTOS" -o "$OUT" \
+        --recording-name "$(cat "$OUT/source.txt")" --timezone Europe/Warsaw
+
+    .venv/bin/python scripts/ocr_photos.py "$PHOTOS" -o "$OUT" \
+        --recording-start 2026-12-30T10:00:00+01:00 \
+        --recording-duration-sec 5400 --timezone Europe/Warsaw
+
+A manually supplied start overrides the recording's metadata. A full date
+AND time are required; a date alone does not establish a recording start.
+Photos before the recording, after its known end, without a usable capture
+time, with only generic EXIF DateTime, or with ambiguous clocks keep a null
+offset. Every successfully assigned offset is explicitly marked estimated
+(`estimated_unbounded` if duration is not known), with capture source and
+minute/second precision. Device clocks and creation-time semantics can be
+wrong; verify the estimates before using them to ground notes.
+
+The photo outputs are a separate contract from `slides_raw.json`: a photo
+is a point-in-time observation, not a continuous slide occurrence. They
+are intended for the private study-source workflow alongside transcripts.
+Handwriting, poor contrast and perspective distortion may still require
+manual review.
+
 ## Chunked ASR
 
     .venv/bin/python scripts/chunked_transcribe.py "$MEDIA" --output-dir "$OUT" --scratch-dir /dev/shm
@@ -459,6 +529,8 @@ Tests (synthetic artifacts and mocked inference/SMB integration):
 
 Keep `transcript.json`, `transcript.txt`, `asr_suspects.json`, the ASR audit pack when applicable,
 `slides/timestamps.json`, representative JPEGs and `slides_raw.json`.
+For audio-only exercises also keep `photos_ocr.json`, `photos_ocr.txt` and
+the original exercise photos if collected.
 Move/copy only completed, finalized WORK packages into the separate private
 study repository. Exclude the originals and processing intermediates
 through its ignore rules; inspect staged files. Review the NAS copy, then

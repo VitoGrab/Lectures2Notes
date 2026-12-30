@@ -78,20 +78,31 @@ CONFLICT_TOLERANCE_S = 5.0
 # the name. Two-digit years are read as 20xx — these are recordings, not
 # archives from 1998.
 FILENAME_TS = re.compile(
-    r"(?<!\d)(\d{2}|\d{4})[-_]?(\d{2})[-_]?(\d{2})[ _T-]+(\d{2})[-:]?(\d{2})(?:[-:]?(\d{2}))?(?!\d)")
+    r"(?<!\d)(\d{2}|\d{4})[-_]?(\d{2})[-_]?(\d{2})[ _T-]+(\d{2})[-:.]?(\d{2})(?:[-:.]?(\d{2}))?(?!\d)")
+# Dotted day-first dates are also used by the local lecture runner.
+FILENAME_TS_DMY = re.compile(
+    r"(?<!\d)(\d{2})\.(\d{2})\.(\d{4})[ _T-]+(\d{2})[-:.]?(\d{2})(?:[-:.]?(\d{2}))?(?!\d)")
+
+
+def parse_filename_capture(name):
+    """Return (datetime, precision) for a device timestamp, or (None, None)."""
+    for pattern in (FILENAME_TS, FILENAME_TS_DMY):
+        for m in pattern.finditer(name):
+            y, mo, d, hh, mm, ss = m.groups()
+            if pattern is FILENAME_TS_DMY:
+                y, d = d, y
+            y = int(y) + 2000 if len(y) == 2 else int(y)
+            try:
+                return (datetime.datetime(y, int(mo), int(d), int(hh), int(mm),
+                                          int(ss or 0)), "second" if ss else "minute")
+            except ValueError:
+                continue  # e.g. a resolution or bitrate that looks like a date
+    return None, None
 
 
 def parse_filename_time(name):
     """-> datetime from a timestamp embedded in the filename, else None."""
-    for m in FILENAME_TS.finditer(name):
-        y, mo, d, hh, mm, ss = m.groups()
-        y = int(y) + 2000 if len(y) == 2 else int(y)
-        try:
-            return datetime.datetime(y, int(mo), int(d), int(hh), int(mm),
-                                     int(ss or 0))
-        except ValueError:
-            continue     # e.g. a resolution or bitrate that looks like a date
-    return None
+    return parse_filename_capture(name)[0]
 
 
 def refine_seconds_with_mtime(path, dt):
@@ -160,10 +171,18 @@ def probe_photo(path):
     try:
         with Image.open(path) as im:
             ex = im.getexif()
-            val = ex.get(36867) or ex.get(306)
-            if not val:
-                val = ex.get_ifd(0x8769).get(36867)
-            return {"duration_s": 0, "creation_raw": val, "model": ex.get(272)}
+            # Most cameras put DateTimeOriginal in the nested EXIF IFD.
+            # Prefer it to the (potentially edited) top-level DateTime.
+            nested = ex.get_ifd(0x8769)
+            original = nested.get(36867) or ex.get(36867)
+            if original:
+                val, tag = original, "DateTimeOriginal"
+                offset = nested.get(36881) or ex.get(36881)  # OffsetTimeOriginal
+            else:
+                val, tag = ex.get(306), "DateTime"
+                offset = nested.get(36880) or ex.get(36880)  # OffsetTime
+            return {"duration_s": 0, "creation_raw": val, "model": ex.get(272),
+                    "creation_tag": tag if val else None, "creation_offset": offset}
     except Exception as e:  # noqa: BLE001 — unreadable/absent EXIF, per file
         return {"duration_s": 0, "creation_raw": None,
                 "error": f"EXIF unreadable: {e}"}

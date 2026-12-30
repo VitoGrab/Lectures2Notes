@@ -27,7 +27,11 @@ recordings, tailored to collecting evidence for separate note-writing tools.
 It supports resumable chunked CPU transcription, ASR audits, automatic Zoom
 slide cropping, Tesseract OCR, global duplicate proposals, human slide review,
 and optional NAS export. Processing can run sequentially for a batch of
-recordings. Original frames and timestamped occurrences are preserved.
+recordings. Original frames and timestamped occurrences are preserved. For
+audio-only exercises with photos, run standalone OCR without a video timeline,
+optionally estimating photo positions from recording and capture timestamps:
+
+    .venv/bin/python scripts/ocr_photos.py /path/to/photos
 
 See [the local CPU MVP guide](docs/LECTURES2NOTES_MVP.md) for setup,
 configuration, review and export. The upstream workflow below remains available.
